@@ -73,7 +73,11 @@
 - **⚔️ Telegraphed Boss Combat** — Committed predator strikes paint a red ground ring. Dash through it for a **Perfect Dodge** slow-mo and guaranteed crit counter; relic guardians add pounce, lunge and frost-slam patterns.
 - **📋 Daily Contracts &amp; Gathering Rhythm** — Three rotating village contracts appear on the bounty board every dawn. While chopping, tap `E` on the beat for a 2× sweet-spot burst and a rising combo.
 - **🍲 Expedition Meals** — The campfire prepares day-long buffs from ingredient pairs: River Feast (+35% gather), Hunter's Stew (+15% ranged), Harvest Bowl (+1 harvest), Warm Custard (cold immunity) and Trail Stew (+10% travel).
+- **🏺 Papercraft Diorama Art Style** — Settings → Graphics switches the whole render to a cut-paper look: posterized paper tones, inked cut-out edges, fine paper grain and faceted flat-shaded shapes. Toggle back to Storybook instantly; the choice persists.
+- **🎒 Shelter Storage** — Deposit backpack goods by amount at your tent/hut/house (STORAGE spot, `V` when home, or the build-board button). Capacity grows 24 → 48 → 72 → 96 → 128 with shelter tier, and stored food never spoils.
+- **📦 Ground Crates** — Overflow loot from chopping, mining, foraging, fishing and harvesting drops into a crate where it fell when your pack is full. Collect it later (Simulation Mode does this automatically); crates persist in saves.
 - **🗺️ Cartography Milestones** — Chart 25/50/75/100% of the fog for permanent travel speed, sprint efficiency, spyglass zoom and a daily insight.
+- **🤖 Simulation Mode** — From the title screen or pause menu, the explorer plays itself: it follows the trail objective, gathers, builds, trades, researches, fishes, cooks, claims contracts and sleeps through the night. 1×/2×/4× speed controls appear on screen; WASD, a world click, or **Take control** hands the game straight back to you.
 - **📍 Waypoints &amp; Impact Juice** — Right-click the globe (or press `P`) to pin a beacon with distance and compass direction. Heavy hits add micro hit-stop, a directional damage arrow, and soft biome music motifs.
 - **🎵 100% Procedural Web Audio** — Surface-aware footsteps, swimming, rowing, axe swings, animal calls, whale song, surf, storm audio and biome motifs synthesized live with zero external audio files.
 

@@ -67,6 +67,15 @@
     <span>📍</span><b id="waypoint-dist">—</b><small id="waypoint-dir">waypoint</small>
   </div>
 
+  <!-- Simulation autopilot status -->
+  <div id="sim-status" class="hidden" role="status" aria-live="polite">
+    <span>🤖 <b>Simulation</b></span><span id="sim-plan">Idle</span>
+    <span id="sim-speeds" aria-label="Simulation speed">
+      <button type="button" data-sim-speed="1">1×</button><button type="button" data-sim-speed="2">2×</button><button type="button" data-sim-speed="4">4×</button>
+    </span>
+    <button id="sim-stop" type="button">Take control</button>
+  </div>
+
   <!-- Toast & Floating RPG Popups -->
   <div id="toast" class="hidden"></div>
   <div id="popups"></div>
@@ -168,6 +177,7 @@
         <li><b>Run &amp; dash:</b> hold <kbd>Shift</kbd> to run (it burns energy). Tap <kbd>Q</kbd> to dash — a short roll through danger with brief invulnerability. Committed predator strikes now paint a red ground ring; dodge through the strike for a <b>Perfect Dodge</b> — brief slow-mo and a guaranteed crit counter. Relic guardians have their own pounce, lunge and slam patterns.</li>
         <li><b>Levels:</b> chopping, fighting, fishing, cooking and wonders earn XP. Level up for perks and better weapons (Rusty Hatchet → Starforged Blade).</li>
         <li><b>Fast travel &amp; waypoints:</b> press <kbd>M</kbd> for the globe, then click any shore to teleport there. Right-click the globe to pin a waypoint beacon, or press <kbd>P</kbd> for pin mode. The waypoint chip shows distance and direction. Charting 25/50/75/100% of the fog grants permanent travel, stamina, spyglass and insight perks.</li>
+        <li><b>Simulation Mode:</b> choose <b>Simulation Mode 🤖</b> on the title screen or pause menu (<kbd>Esc</kbd>) and the explorer plays itself — following the trail objective, gathering, building, trading, researching, fishing, cooking and sleeping, with 1×/2×/4× speed controls at the top of the screen. Press WASD, click the world, or tap <b>Take control</b> to jump back in instantly.</li>
         <li><b>Life chapters:</b> Arrival → Roots → Family → Mastery → Legacy. Each chapter unlocks a life trait. Open <kbd>J</kbd> for the journal story, family, technology and almanac tabs.</li>
         <li><b>Weather:</b> press <kbd>N</kbd> for the almanac. A day before a hazard the sky darkens, birds flee inland, farm animals head for the barn, tracks appear, and a neighbour warns you. Build storm shutters, a lightning rod, sandbags, hail netting, a cellar, a well, irrigation, a pump or an ash mask before it hits. A scarecrow deters night robbers.</li>
         <li><b>Research:</b> press <kbd>K</kbd> to open the workshop. Earn insight by discovering things, surviving hazards and completing chapters; research tools, buildings and firearms. Build the Workshop on the homestead board (<kbd>H</kbd>) once researched.</li>
@@ -175,6 +185,7 @@
         <li><b>Bounties &amp; contracts:</b> press <kbd>B</kbd> for the bounty board. Each dawn brings three rotating <b>daily contracts</b> from villagers — catch fish, chop wood, cull wolves, deliver goods — with same-day gold and insight rewards. Deer and hares roam the forest and fields; a clean shot yields bonus meat, and wounded animals leave a blood trail. Drive off poachers or confront them. Wild prey and predators replenish at dawn; well-fed pairs of livestock may raise a new animal.</li>
         <li><b>Tools:</b> research upgrades the whole kit — fishing handline → rod → net → trap, farming hoe → plough → seed drill → thresher, building hammer → saw → power tools. The hero visibly carries the new rod, saw and drill.</li>
         <li><b>Accessibility:</b> pause menu settings include reduced flashes/shake, large text, high-contrast panels, pause-on-hazard, and the Cozy difficulty.</li>
+        <li><b>Art style:</b> Settings → Graphics toggles between the default <b>Storybook</b> look and <b>Papercraft diorama</b> — posterized paper tones, cut-out edges, paper grain and faceted flat-shaded shapes. It applies instantly and is remembered next time.</li>
         <li><b>Legacy:</b> when your goals are met, retire into an heir from the homestead board. New Game+ keeps your blueprints, journal and one heirloom tool, with harsher weather.</li>
         <li><b>Threats:</b> bears, wolves, and night robbers, tolls and rustlers. Confront robbers to pay, fight or intimidate. Lanterns, dogs and fences deter them.</li>
         <li><b>Fernwood:</b> tend the eternal flame 3×.</li>
@@ -190,6 +201,8 @@
         <li><b>Survive:</b> running burns energy — eat food (<kbd>F</kbd>), rest by standing still, beware the arctic cold.</li>
         <li><b>Live:</b> hunger drains slowly now — explore first, eat later. Press <kbd>H</kbd> for the homestead board: light a campfire, pitch a tent, then build hut → farmhouse, dig a well, plant plots, raise animals.</li>
         <li><b>Expedition meals:</b> the campfire now prepares buffs. Fish + fish = River Feast (+35% gather speed today); meat + meat = Hunter's Stew (+15% ranged); food + food = Harvest Bowl (+1 harvest); egg + milk = Warm Custard (cold immunity); mixed produce = Trail Stew (+10% travel). Eat the meal with <kbd>F</kbd>.</li>
+        <li><b>Shelter storage:</b> at your tent, hut or house, open the <b>🎒 STORAGE</b> spot (or press <kbd>V</kbd> when home, or use the button on the build board) to deposit backpack goods <b>by amount</b> — type a number per item and Store/Take, or stash everything. Storage grows with your shelter (tent 24 → hut 48 → farmhouse 72 → big farmhouse 96 → manor 128) and stored food never spoils.</li>
+        <li><b>Ground crates:</b> when your pack is full, gathered timber, stone, food, fish and harvests now drop into a <b>📦 crate</b> where they fell instead of being lost. Come back with pack room to collect them — Simulation Mode picks crates up on its own.</li>
         <li><b>Family:</b> befriend Marina with gifts, craft a sunstone ring, marry, raise kids — every mouth adds upkeep. Hire hands, survive droughts, floods, tornadoes and wolf packs, then retire into your heir.</li>
         <li><b>Bears & wolves:</b> adults flash ❗ before a heavy swipe — dash away or take the hit. Click a predator once and your hero fights automatically. Pick 🌿 remedy from glowing bushes, press <kbd>R</kbd> to heal fast. Save anytime from the pause menu (<kbd>Esc</kbd> → Save Game); death returns you to your last save.</li>
       </ul>
@@ -255,6 +268,23 @@
       <div id="build-goals"></div>
       <div id="build-list"></div>
       <button id="btn-build-leave">Back to work 👋</button>
+      <button id="btn-build-storage">🎒 Shelter storage</button>
+    </div>
+  </div>
+
+  <!-- Shelter storage -->
+  <div id="storage-overlay" class="hidden">
+    <div class="help-card npc-card wide-card">
+      <button id="btn-close-storage" class="journal-close" title="Close (Esc)">×</button>
+      <div class="journal-eyebrow">🎒 SHELTER STORAGE</div>
+      <h2>Stash it at home.</h2>
+      <p class="journal-sub" id="storage-sub">0 / 24 stored</p>
+      <div class="storage-actions">
+        <button id="btn-storage-all-in" class="menu-btn menu-btn-small">Store everything</button>
+        <button id="btn-storage-all-out" class="menu-btn menu-btn-small">Take everything that fits</button>
+      </div>
+      <div id="storage-list"></div>
+      <button id="btn-storage-leave">Back to work 👋</button>
     </div>
   </div>
 
@@ -360,6 +390,7 @@
       <div id="title-buttons">
         <button id="btn-continue" class="menu-btn">Continue ▶</button>
         <button id="btn-newgame" class="menu-btn">New Game 🌱</button>
+        <button id="btn-simulation" class="menu-btn">Simulation Mode 🤖</button>
         <button id="btn-title-options" class="menu-btn">Options ⚙️</button>
       </div>
       <div id="slot-picker" class="hidden">
@@ -378,6 +409,7 @@
       <p id="pause-sub" class="journal-sub"></p>
       <div id="pause-buttons">
         <button id="btn-resume" class="menu-btn">Resume ▶</button>
+        <button id="btn-simulation-pause" class="menu-btn">Simulation Mode 🤖</button>
         <button id="btn-save" class="menu-btn">Save Game 💾</button>
         <button id="btn-pause-options" class="menu-btn">Options ⚙️</button>
         <button id="btn-quit-title" class="menu-btn">Quit to Title 🏠</button>

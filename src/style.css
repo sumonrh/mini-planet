@@ -131,6 +131,27 @@ html, body {
 #interact-label { font-size: 15px; font-weight: 500; display: block; }
 #interact-arrow { opacity: 0.6; font-size: 22px; }
 
+#sim-status {
+  position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 46;
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 14px;
+  background: rgba(10, 26, 32, 0.9); color: #eaf2f5;
+  border: 1px solid rgba(122, 217, 255, 0.45); border-radius: 999px;
+  box-shadow: 0 8px 30px rgba(0,0,0,0.4); font-size: 12px; backdrop-filter: blur(6px);
+  white-space: nowrap;
+}
+#sim-status.hidden { display: none; }
+#sim-status b { color: #7ad9ff; letter-spacing: 0.04em; }
+#sim-plan { color: #ffd97a; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+#sim-speeds button, #sim-stop {
+  background: rgba(255,255,255,0.1); color: #eaf2f5; border: 1px solid rgba(255,255,255,0.22);
+  border-radius: 999px; padding: 5px 10px; font-size: 11px; cursor: pointer;
+}
+#sim-speeds button.on { background: #7ad9ff; color: #0a2028; border-color: #7ad9ff; font-weight: 700; }
+#sim-stop { background: rgba(255, 217, 122, 0.18); }
+#sim-stop:hover, #sim-speeds button:hover { background: rgba(255,255,255,0.22); }
+#sim-stop:hover { background: rgba(255, 217, 122, 0.35); }
+@media (max-width: 640px) { #sim-plan { display: none; } }
+
 #toast {
   position: fixed; top: 76px; left: 50%; transform: translateX(-50%); z-index: 45;
   background: rgba(255, 217, 122, 0.95); color: #2a2000; font-weight: 600; font-size: 14px;
@@ -519,6 +540,39 @@ body.custom-cursor #scene { cursor: none; }
 #build-overlay .npc-trade .trade-route { font-size: 13.5px; font-weight: 700; color: #9df0a8; }
 #build-overlay .npc-trade .trade-blurb { font-size: 11px; color: #c3d2d8; }
 #build-overlay .npc-trade .trade-count { font-size: 11px; color: #9df0a8; white-space: nowrap; }
+
+#storage-overlay {
+  position: fixed; inset: 0; z-index: 51; display: flex; align-items: center; justify-content: center;
+  background: rgba(5,12,18,0.55); backdrop-filter: blur(3px);
+}
+#storage-overlay .npc-card { position: relative; max-height: 86vh; overflow-y: auto; min-width: min(560px, calc(100vw - 40px)); }
+#storage-overlay .journal-close {
+  background: transparent; border: none; border-radius: 50%;
+  padding: 2px 8px; margin-top: 0; font-weight: 400; color: #aabcad;
+}
+#storage-overlay .journal-close:hover { background: rgba(255,255,255,0.08); color: #fff; }
+.storage-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 12px; }
+#storage-list { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 10px; }
+.storage-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  background: rgba(255,255,255,0.05); border: 1px solid rgba(157,240,168,0.28);
+  border-radius: 12px; padding: 8px 10px;
+}
+.storage-row .sname { min-width: 104px; font-weight: 700; font-size: 13px; }
+.storage-row .scounts { min-width: 132px; font-size: 12px; color: #aebfc5; }
+.storage-row .samt {
+  width: 52px; padding: 5px 6px; border-radius: 8px; text-align: center;
+  background: rgba(0,0,0,0.35); color: #fff; border: 1px solid rgba(255,255,255,0.25);
+  font-family: inherit; font-size: 12px;
+}
+.storage-row .sbtn { padding: 5px 10px; font-size: 11px; width: auto; flex: 0 0 auto; }
+.storage-row .soff { opacity: 0; pointer-events: none; }
+#btn-storage-leave, #btn-build-storage {
+  margin-top: 6px; background: transparent; border: 1px solid rgba(255,255,255,0.25);
+  border-radius: 999px; padding: 9px 22px; color: #eaf2f5; cursor: pointer; font-size: 13px; font-family: inherit;
+}
+#btn-storage-leave:hover, #btn-build-storage:hover { background: rgba(255,255,255,0.1); }
+@media (max-width: 640px) { .storage-row .scounts { min-width: 110px; } }
 #btn-build-leave {
   margin-top: 10px; background: transparent; border: 1px solid rgba(255,255,255,0.25);
   border-radius: 999px; padding: 9px 22px; color: #eaf2f5; cursor: pointer; font-size: 13px; font-family: inherit;

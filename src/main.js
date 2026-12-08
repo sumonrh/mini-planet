@@ -3,6 +3,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import novaGlbUrl from './assets/nova.glb?url';
 import pipGlbUrl from './assets/pip.glb?url';
@@ -52,12 +53,62 @@ composer.setSize(innerWidth, innerHeight);
 composer.addPass(new RenderPass(scene, camera));
 composer.addPass(new OutputPass());
 
+// Papercraft diorama style: posterized paper colors, dark cut-out edges and a
+// light paper grain over the finished image. uAmount blends it in.
+const PapercraftShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uAmount: { value: 0 },
+    uLevels: { value: 6.0 },
+    uTexel: { value: new THREE.Vector2(1 / Math.max(1, innerWidth), 1 / Math.max(1, innerHeight)) },
+    uInk: { value: new THREE.Color(0x2b2018) },
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+  `,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform float uAmount, uLevels;
+    uniform vec2 uTexel;
+    uniform vec3 uInk;
+    varying vec2 vUv;
+    float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+    float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    void main() {
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      // paper palette: quantized tones lifted toward warm cream
+      vec3 q = floor(c * uLevels + 0.5) / uLevels;
+      q = mix(q, vec3(1.0) - (vec3(1.0) - q) * vec3(1.04, 1.0, 0.93), 0.55);
+      // cut-out edges from the luminance gradient
+      vec2 px = uTexel * 1.5;
+      float lx = lum(texture2D(tDiffuse, vUv + vec2(px.x, 0.0)).rgb) - lum(texture2D(tDiffuse, vUv - vec2(px.x, 0.0)).rgb);
+      float ly = lum(texture2D(tDiffuse, vUv + vec2(0.0, px.y)).rgb) - lum(texture2D(tDiffuse, vUv - vec2(0.0, px.y)).rgb);
+      float edge = smoothstep(0.045, 0.16, length(vec2(lx, ly)));
+      // fine paper grain
+      float grain = (hash(floor(vUv / uTexel * 0.6)) - 0.5) * 0.04;
+      vec3 paper = mix(q, uInk, edge * 0.8) + grain;
+      gl_FragColor = vec4(mix(c, paper, uAmount), 1.0);
+    }
+  `,
+};
+const paperPass = new ShaderPass(PapercraftShader);
+composer.addPass(paperPass);
+function updatePaperTexel() {
+  try {
+    const pr = renderer.getPixelRatio();
+    paperPass.uniforms.uTexel.value.set(1 / Math.max(1, innerWidth * pr), 1 / Math.max(1, innerHeight * pr));
+  } catch { /* headless */ }
+}
+updatePaperTexel();
+
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
   composer.setPixelRatio(renderer.getPixelRatio());
   composer.setSize(innerWidth, innerHeight);
+  updatePaperTexel();
 });
 
 // ---------- lights ----------
@@ -1235,18 +1286,27 @@ function gatherHit(nd) {
   chime(nd.chime + Math.round(heat * 160) + (sweet ? 220 + gatherCombo * 45 : 0));
   if (nd.prog >= th) {
     const reward = sweet ? 2 : 1;
-    let got = 0;
-    for (let i = 0; i < reward; i++) if (addItem(nd.item, 1)) got++; else break;
-    if (!got) { nd.prog = th; return; } // pack full: keep it ready
+    const room = Math.max(0, packCap() - packSize());
+    const got = Math.min(reward, room);
+    const overflow = reward - got;
+    if (got > 0) inv[nd.item] = (inv[nd.item] || 0) + got;
     nd.prog = 0;
-    toast(`+${got} ${nd.icon} ${nd.item}${sweet ? ' — sweet spot!' : ''}`);
-    if (nd.item === 'wood') Life.stats.woodChopped = (Life.stats.woodChopped || 0) + got;
+    if (overflow > 0) {
+      // pack full: the rest lands in a crate at the node instead of freezing it
+      dropCrate(nd.item, overflow, fxPos);
+      toast(got > 0
+        ? `+${got} ${nd.icon} ${nd.item} — pack filled, ${overflow} left in a crate here 📦`
+        : `🎒 Pack full — ${overflow} ${nd.icon} dropped in a crate here!`);
+    } else {
+      toast(`+${got} ${nd.icon} ${nd.item}${sweet ? ' — sweet spot!' : ''}`);
+    }
+    if (nd.item === 'wood') Life.stats.woodChopped = (Life.stats.woodChopped || 0) + got + overflow;
     Life.stats.firstGather = Life.stats.firstGather || {};
     if (!Life.stats.firstGather[nd.item]) {
       Life.stats.firstGather[nd.item] = true;
       grantInsight(1, `First ${nd.item}`);
     }
-    if (onPopup) onPopup(fxPos, `+${got} ${nd.icon}`, sweet ? '#9df0a8' : '#ffe596');
+    if (onPopup) onPopup(fxPos, got > 0 ? `+${got} ${nd.icon}` : `📦 +${overflow}`, sweet ? '#9df0a8' : '#ffe596');
     if (onGainXp) onGainXp((splitting ? 6 : 8) * (sweet ? 2 : 1), fxPos);
     if (splitting) {
       flyChunk(nd.fallRoot.position.clone()); // split piece flies to the pack
@@ -1295,6 +1355,90 @@ function flyPickup(from, kind, color) {
   m.rotation.set(rand(0, Math.PI), rand(0, Math.PI), rand(0, Math.PI));
   scene.add(m);
   chunks.push({ m, life: 0.7 });
+}
+// ---------- dropped crates: overflow loot waits on the ground ----------
+// When the pack is full, gathered resources no longer vanish or freeze the
+// node — they land in a crate where they fell, ready to collect later.
+const groundCrates = [];
+let crateSeq = 0;
+const CRATE_COLORS = { wood: 0x8a6238, stone: 0x8d8f93, food: 0xe07b2a, fish: 0x5fb6d9, meat: 0xc9503c, wool: 0xf3ece2, fur: 0x9a6b42, leather: 0xa9743f, remedy: 0x50ffaa, egg: 0xf3e9dc, milk: 0xe8f2f4, meal: 0xffb35a, gold: 0xe8c33d };
+const CRATE_ICONS = { wood: '🪵', stone: '🪨', food: '🍎', fish: '🐟', meat: '🍖', wool: '🐑', fur: '🟫', leather: '🟤', remedy: '🌿', egg: '🥚', milk: '🥛', meal: '🍲', gold: '🪙' };
+function makeCrateMesh(item) {
+  const g = new THREE.Group();
+  const bodyM = mat(0x8a6238, { roughness: 0.9 });
+  const darkM = mat(0x6b4a2f, { roughness: 0.92 });
+  const bandM = mat(CRATE_COLORS[item] || 0x8a6238, { roughness: 0.7 });
+  g.add(mesh(new THREE.BoxGeometry(0.95, 0.62, 0.95), bodyM, 0, 0.31, 0));
+  g.add(mesh(new THREE.BoxGeometry(1.04, 0.16, 1.04), darkM, 0, 0.7, 0));
+  g.add(mesh(new THREE.BoxGeometry(1.0, 0.18, 1.0), bandM, 0, 0.4, 0, false));
+  for (const sx of [-1, 1]) for (const sz of [-1, 1])
+    g.add(mesh(new THREE.BoxGeometry(0.12, 0.66, 0.12), darkM, sx * 0.44, 0.33, sz * 0.44, false));
+  return g;
+}
+function spawnCrate(item, count, lat, lon) {
+  const n = latLonToVec3(Number(lat) || 0, Number(lon) || 0, 0).normalize();
+  const pos = n.clone().multiplyScalar(R + heightFor(n) + 0.05);
+  const g = makeCrateMesh(item);
+  g.position.copy(pos);
+  orientOnSphere(g, pos, rand(Math.PI * 2));
+  scene.add(g);
+  const entry = { item, count: Math.max(1, Math.floor(Number(count) || 1)), mesh: g, pos: g.position.clone() };
+  const it = {
+    id: 'crate' + (++crateSeq), pos: g.position.clone(), crate: entry, kind: '📦 CRATE',
+    label: () => `📦 ${entry.count} ${CRATE_ICONS[entry.item] || '📦'} ${entry.item} — take`,
+    onUse: () => takeCrate(entry),
+  };
+  entry.interact = it;
+  addInteract(it);
+  groundCrates.push(entry);
+  return entry;
+}
+function dropCrate(item, count, fromPos) {
+  count = Math.max(0, Math.floor(Number(count) || 0));
+  if (count <= 0 || !fromPos) return null;
+  const n = fromPos.clone().normalize();
+  const groundPos = n.clone().multiplyScalar(R + heightFor(n) + 0.05);
+  for (const e of groundCrates) {
+    if (e.item === item && e.mesh.position.distanceTo(groundPos) < 2.4) {
+      e.count += count;
+      try { saveCheckpoint(); } catch { /* noop */ }
+      return e;
+    }
+  }
+  const ll = normalToLatLon(n);
+  const entry = spawnCrate(item, count, ll.lat, ll.lon);
+  try { saveCheckpoint(); } catch { /* noop */ }
+  return entry;
+}
+function removeCrate(entry) {
+  const ix = groundCrates.indexOf(entry);
+  if (ix >= 0) groundCrates.splice(ix, 1);
+  if (entry.mesh) scene.remove(entry.mesh);
+  if (entry.interact) {
+    const jx = interactables.indexOf(entry.interact);
+    if (jx >= 0) interactables.splice(jx, 1);
+    if (activeTask?.interact === entry.interact) { try { clearAutoTask(); } catch { /* noop */ } }
+    entry.interact = null;
+  }
+}
+function clearAllCrates() {
+  for (const e of [...groundCrates]) removeCrate(e);
+}
+function takeCrate(entry) {
+  if (!entry || entry.count <= 0) return 0;
+  const room = Math.max(0, packCap() - packSize());
+  if (room <= 0) { toast('🎒 Pack full — make room first (use or store goods).'); return 0; }
+  const take = Math.min(entry.count, room);
+  inv[entry.item] = (inv[entry.item] || 0) + take;
+  try { if (entry.item === 'gold' && Life?.stats) Life.stats.goldEarned += take; } catch { /* noop */ }
+  entry.count -= take;
+  toast(`📦 Took ${take} ${CRATE_ICONS[entry.item] || '📦'} ${entry.item}.`);
+  chime(640);
+  if (onGainXp) onGainXp(4, entry.mesh.position.clone());
+  if (entry.count <= 0) removeCrate(entry);
+  renderStats();
+  try { saveCheckpoint(); } catch { /* noop */ }
+  return take;
 }
 tickers.push((t, dt) => {
   for (let i = chunks.length - 1; i >= 0; i--) {
@@ -4936,6 +5080,7 @@ function loadHeroCharacter(key) {
       g.mixer.update(0);
       for (const child of g.procedural) child.visible = false;
       cleanHeroShadows();
+      try { applyArtStyle(); } catch { /* style not ready yet */ }
       player.userData.meshCount = meshCount;
       console.info(`[hero] ${def.name} GLB active: ${meshCount} meshes, clips ${g.clips.join(', ')}`);
     } catch (err) {
@@ -5569,6 +5714,161 @@ function removeItems(cost) {
   renderStats();
   return true;
 }
+
+// ---------- shelter storage (tent / hut / house) ----------
+// Goods can be stashed at home so the pack stays light on expeditions. Stored
+// food never spoils, and capacity grows as the shelter improves.
+const shelterStore = {};
+const STORE_ITEMS = ['wood', 'stone', 'gold', 'food', 'fish', 'meat', 'wool', 'fur', 'leather', 'remedy', 'egg', 'milk', 'meal'];
+const STORE_NAMES = { wood: 'Wood', stone: 'Stone', gold: 'Gold', food: 'Food', fish: 'Fish', meat: 'Meat', wool: 'Wool', fur: 'Fur', leather: 'Leather', remedy: 'Remedy', egg: 'Eggs', milk: 'Milk', meal: 'Meals' };
+const storeAmt = {};
+let storageOpen = false;
+function storageCap() {
+  if (Home.house >= 4) return 128;
+  if (Home.house === 3) return 96;
+  if (Home.house === 2) return 72;
+  if (Home.house === 1) return 48;
+  return Home.tent ? 24 : 0;
+}
+function storageUsed() { return STORE_ITEMS.reduce((a, k) => a + (shelterStore[k] || 0), 0); }
+function depositItem(id, n) {
+  n = Math.max(0, Math.floor(Number(n) || 0));
+  if (!STORE_NAMES[id] || n <= 0) return 0;
+  const room = Math.max(0, storageCap() - storageUsed());
+  const take = Math.min(n, inv[id] || 0, room);
+  if (take <= 0) return 0;
+  inv[id] -= take;
+  shelterStore[id] = (shelterStore[id] || 0) + take;
+  renderStats();
+  return take;
+}
+function withdrawItem(id, n) {
+  n = Math.max(0, Math.floor(Number(n) || 0));
+  if (!STORE_NAMES[id] || n <= 0) return 0;
+  const room = Math.max(0, packCap() - packSize());
+  const take = Math.min(n, shelterStore[id] || 0, room);
+  if (take <= 0) return 0;
+  shelterStore[id] -= take;
+  if (!shelterStore[id]) delete shelterStore[id];
+  inv[id] = (inv[id] || 0) + take;
+  renderStats();
+  return take;
+}
+function depositAllItems(bulkOnly = false) {
+  const ids = bulkOnly ? ['wood', 'stone', 'wool', 'fur', 'leather'] : STORE_ITEMS;
+  let moved = 0;
+  for (const id of ids) moved += depositItem(id, inv[id] || 0);
+  if (moved > 0) { saveCheckpoint(); if (storageOpen) renderStorage(); }
+  return moved;
+}
+function withdrawAllItems() {
+  let moved = 0;
+  for (const id of STORE_ITEMS) moved += withdrawItem(id, shelterStore[id] || 0);
+  if (moved > 0) { saveCheckpoint(); if (storageOpen) renderStorage(); }
+  return moved;
+}
+function openStorage() {
+  if (playerDead) return;
+  if (!shelterBuilt()) return toast('⛺ Pitch a tent (or build a hut) before you can store goods at home.');
+  try { closeBuild(); closeTrade(); } catch { /* noop */ }
+  storageOpen = true;
+  document.getElementById('storage-overlay')?.classList.remove('hidden');
+  renderStorage();
+  chime(520);
+}
+function closeStorage() {
+  storageOpen = false;
+  document.getElementById('storage-overlay')?.classList.add('hidden');
+}
+function toggleStorageNearShelter() {
+  if (storageOpen) { closeStorage(); return; }
+  if (!shelterBuilt()) return toast('⛺ Storage needs a tent, hut or house (H).');
+  const anchorIt = interactables.find((x) => x.id === 'home-storage') || interactables.find((x) => x.id === 'home-door');
+  const near = anchorIt && player.position.distanceTo(anchorIt.pos) < 9;
+  if (!near) return toast('🏠 Your storage is at your shelter — head home first.');
+  openStorage();
+}
+function renderStorage() {
+  const list = document.getElementById('storage-list');
+  const sub = document.getElementById('storage-sub');
+  if (!list) return;
+  if (sub) sub.textContent = `${storageUsed()} / ${storageCap()} stored · pack ${packSize()} / ${packCap()} · stored goods keep fresh`;
+  list.innerHTML = '';
+  for (const id of STORE_ITEMS) {
+    const have = inv[id] || 0, kept = shelterStore[id] || 0;
+    const row = document.createElement('div');
+    row.className = 'storage-row';
+    const name = document.createElement('span');
+    name.className = 'sname';
+    name.textContent = `${ITEM_ICON[id] || '📦'} ${STORE_NAMES[id]}`;
+    const counts = document.createElement('span');
+    counts.className = 'scounts';
+    counts.textContent = `pack ${have} · stored ${kept}`;
+    const amt = document.createElement('input');
+    amt.type = 'number'; amt.min = '1'; amt.max = '999'; amt.className = 'samt';
+    amt.value = String(storeAmt[id] || 1);
+    amt.title = 'How many to move with Store / Take';
+    amt.addEventListener('input', () => { storeAmt[id] = Math.max(1, Math.floor(Number(amt.value) || 1)); });
+    const mkBtn = (label, title, fn) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'loadout-btn sbtn'; b.textContent = label; b.title = title;
+      b.disabled = fn.disabled;
+      b.onclick = fn.onClick;
+      return b;
+    };
+    const storeBtn = mkBtn('Store', `Store this amount of ${STORE_NAMES[id]}`, {
+      disabled: have <= 0 || storageUsed() >= storageCap(),
+      onClick: () => {
+        const moved = depositItem(id, storeAmt[id] || 1);
+        if (moved <= 0) toast(have <= 0 ? `🎒 No ${STORE_NAMES[id]} in your pack.` : '🎒 Storage is full.');
+        else { toast(`🎒 Stored ${moved} ${STORE_NAMES[id]}.`); chime(600); saveCheckpoint(); }
+        renderStorage();
+      },
+    });
+    const storeAllBtn = mkBtn('All in', `Store all ${STORE_NAMES[id]}`, {
+      disabled: have <= 0 || storageUsed() >= storageCap(),
+      onClick: () => {
+        const moved = depositAllItems(false);
+        toast(moved > 0 ? `🎒 Stored ${moved} goods at home.` : '🎒 Nothing more fits.');
+        renderStorage();
+      },
+    });
+    const takeBtn = mkBtn('Take', `Take this amount of ${STORE_NAMES[id]}`, {
+      disabled: kept <= 0 || packSize() >= packCap(),
+      onClick: () => {
+        const moved = withdrawItem(id, storeAmt[id] || 1);
+        if (moved <= 0) toast(kept <= 0 ? `🎒 No ${STORE_NAMES[id]} stored.` : '🎒 Pack is full.');
+        else { toast(`🎒 Took ${moved} ${STORE_NAMES[id]}.`); chime(620); saveCheckpoint(); }
+        renderStorage();
+      },
+    });
+    const takeAllBtn = mkBtn('All out', `Take all ${STORE_NAMES[id]} that fit`, {
+      disabled: kept <= 0 || packSize() >= packCap(),
+      onClick: () => {
+        const moved = withdrawItem(id, shelterStore[id] || 0);
+        toast(moved > 0 ? `🎒 Took ${moved} ${STORE_NAMES[id]}.` : '🎒 Pack is full.');
+        if (moved > 0) saveCheckpoint();
+        renderStorage();
+      },
+    });
+    row.append(name, counts, amt, storeBtn, storeAllBtn, takeBtn, takeAllBtn);
+    list.appendChild(row);
+  }
+}
+document.getElementById('btn-build-storage')?.addEventListener('click', openStorage);
+document.getElementById('btn-close-storage')?.addEventListener('click', closeStorage);
+document.getElementById('btn-storage-leave')?.addEventListener('click', closeStorage);
+document.getElementById('btn-storage-all-in')?.addEventListener('click', () => {
+  const moved = depositAllItems(false);
+  toast(moved > 0 ? `🎒 Stored ${moved} goods at home.` : '🎒 Nothing more fits in storage.');
+  renderStorage();
+});
+document.getElementById('btn-storage-all-out')?.addEventListener('click', () => {
+  const moved = withdrawAllItems();
+  toast(moved > 0 ? `🎒 Took ${moved} stored goods.` : '🎒 Nothing stored — or your pack is full.');
+  renderStorage();
+});
+document.getElementById('storage-overlay')?.addEventListener('pointerdown', (e) => { if (e.target.id === 'storage-overlay') closeStorage(); });
 function eatFood(automatic = false) {
   if (playerDead) return false;
   // trail priority: hearty meals first, then milk, berries, raw eggs last
@@ -5998,8 +6298,10 @@ function landFish(zone, spec, sea) {
   const isRecord = !prev || Number(sz) > prev.best;
   Life.fishBook[spec.id] = { n: (prev?.n || 0) + count, best: isRecord ? Number(sz) : prev.best, name: spec.name };
   let got = 0;
-  for (let i = 0; i < count; i++) { if (!addItem(sea ? 'fish' : 'food', 1)) break; got++; }
-  if (!got) return;
+  const dropItem = sea ? 'fish' : 'food';
+  for (let i = 0; i < count; i++) { if (!addItem(dropItem, 1)) break; got++; }
+  const overflow = count - got;
+  if (overflow > 0) dropCrate(dropItem, overflow, player.position.clone());
   const trophy = !!spec.trophy;
   if (trophy) {
     Life.stats.trophies = (Life.stats.trophies || 0) + 1;
@@ -6011,7 +6313,9 @@ function landFish(zone, spec, sea) {
   burst(player.position.clone(), trophy ? 0xffd97a : 0x7ad9ff, trophy ? 40 : 30, 3);
   chime(660); setTimeout(() => chime(880), 120);
   const many = got > 1 ? ` ×${got}` : '';
-  toast(`${spec.icon || '🐟'} ${spec.name} ${sz}kg${many}! (+${got} ${sea ? 'fish' : 'food'}${isRecord ? ' — NEW RECORD!' : ''})${trophy ? ' — TROPHY! +5🪙' : ''}${zone ? ` — ${zone.name}` : ''}`);
+  toast(got > 0
+    ? `${spec.icon || '🐟'} ${spec.name} ${sz}kg${many}! (+${got} ${dropItem}${overflow ? `, ${overflow} crated📦` : ''}${isRecord ? ' — NEW RECORD!' : ''})${trophy ? ' — TROPHY! +5🪙' : ''}${zone ? ` — ${zone.name}` : ''}`
+    : `🎒 Pack full — the ${spec.name} went into a crate at your feet!`);
   if (sea) { if (onGainXp) onGainXp(trophy ? 55 : isRecord ? 25 : 14, player.position.clone()); grantInsight(trophy ? 4 : 1, trophy ? `Trophy: ${spec.name}` : 'Caught a fish'); }
   else if (onGainXp) onGainXp(trophy ? 50 : isRecord ? 22 : 12, player.position.clone());
 }
@@ -8402,6 +8706,8 @@ function saveLife() {
     pendingMealBuff: Life.pendingMealBuff || null,
     buffs: { ...Buffs },
     dailyContracts: (Life.dailyContracts || []).map((c) => ({ ...c })),
+    crates: groundCrates.map((c) => { const ll = normalToLatLon(c.mesh.position.clone().normalize()); return { item: c.item, count: c.count, lat: ll.lat, lon: ll.lon }; }),
+    store: { ...shelterStore },
     animals: animals.map((a) => ({ kind: a.kind, fed: a.fed, sick: a.sick })),
     hearts: NPCS.map((n) => ({ id: n.id, hearts: n.hearts || 0 })),
   };
@@ -8436,6 +8742,17 @@ function restoreLife(s) {
   ArtifactState.claimed = { ...(s.artifacts || {}) };
   ArtifactState.count = Object.keys(ArtifactState.claimed).length;
   if (typeof refreshArtifactVisuals === 'function') refreshArtifactVisuals();
+  for (const k of Object.keys(shelterStore)) delete shelterStore[k];
+  if (s.store) for (const id of STORE_ITEMS) {
+    const n = Math.floor(Number(s.store[id]) || 0);
+    if (n > 0) shelterStore[id] = n;
+  }
+  clearAllCrates();
+  if (Array.isArray(s.crates)) for (const c of s.crates) {
+    if (c && STORE_NAMES[c.item] && Number(c.count) > 0 && Number.isFinite(Number(c.lat)) && Number.isFinite(Number(c.lon))) {
+      spawnCrate(c.item, Math.floor(Number(c.count)), Number(c.lat), Number(c.lon));
+    }
+  }
   if (s.rpg) {
     RPG.level = Math.max(1, Math.min(20, s.rpg.level | 0 || 1));
     RPG.xp = Math.max(0, s.rpg.xp || 0);
@@ -9476,6 +9793,11 @@ addInteract({
     openBuild();
   },
 });
+addInteract({
+  id: 'home-storage', pos: homeSpot(-2.8, 57.5, 1.2), kind: '🎒 STORAGE',
+  label: () => (shelterBuilt() ? `Shelter storage (${storageUsed()}/${storageCap()})` : 'Pitch a tent first (H)'),
+  onUse: () => (shelterBuilt() ? openStorage() : toast('⛺ Pitch a tent (or build a hut) to store goods at home.')),
+});
 function syncHomeInteractPositions() {
   const move = (id, key, h) => {
     const it = interactables.find((x) => x.id === id);
@@ -9485,6 +9807,7 @@ function syncHomeInteractPositions() {
   };
   move('home-door', 'house', 1.6);
   move('home-bed', 'house', 1.2);
+  move('home-storage', 'house', 1.2);
   for (const k of ['well', 'barn', 'stall', 'workshop']) move('home-' + k, k, k === 'barn' ? 1.5 : 1);
   for (let i = 0; i < 6; i++) move('plot' + i, 'plot' + i, 0.9);
 }
@@ -9515,19 +9838,22 @@ function plotCycle(i) {
   const p = Home.plots[i];
   if (p.crop && p.growth >= 3) {
     const yieldN = harvestYield();
-    if (packSize() + yieldN > packCap()) return toast('🎒 Pack full — make room, then harvest!');
+    const room = Math.max(0, packCap() - packSize());
+    const gotN = Math.min(yieldN, room);
+    const overN = yieldN - gotN;
     const firstHarvest = !byId('harvest').done;
     p.crop = false; p.growth = 0; p.water = false;
-    for (let n = 0; n < yieldN; n++) addItem('food', 1);
+    for (let n = 0; n < gotN; n++) addItem('food', 1);
     Life.stats.harvests++;
     startChop(null, 'pick');
     const plotPos = plotMesh[i] ? plotMesh[i].g.position.clone() : homeSpot(siteFor('plot' + i).lat, siteFor('plot' + i).lon, 1);
+    if (overN > 0) dropCrate('food', overN, plotPos);
     for (let n = 0; n < yieldN; n++) {
       flyPickup(plotPos.clone().add(V3(rand(-0.45, 0.45), 0.55 + n * 0.12, rand(-0.45, 0.45))), 'crop', 0xe07b2a);
     }
     if (onPopup) onPopup(plotPos.clone().add(V3(0, 0.9, 0)), `+${yieldN} 🍎`, '#ffe596');
     burst(plotPos, 0x8fd06a, 12, 1.6);
-    chime(600); toast(`🌾 Harvest! (+${yieldN}🍎)${farmingTier() >= 2 ? ` · ${['hoe', 'plough', 'seed drill', 'thresher'][farmingTier()]}` : ''}`);
+    chime(600); toast(`🌾 Harvest! (+${gotN}🍎${overN ? `, ${overN} crated📦` : ''})${farmingTier() >= 2 ? ` · ${['hoe', 'plough', 'seed drill', 'thresher'][farmingTier()]}` : ''}`);
     if (onGainXp) onGainXp(12, plotPos);
     if (firstHarvest) { byId('harvest').stage = 3; completeWonder('harvest'); }
   } else if (p.crop && !p.water) {
@@ -14322,6 +14648,7 @@ const SETTINGS_GROUPS = [
 const SETTINGS_DEFS = [
   { id: 'sound', group: 'audio', name: 'Sound', desc: 'Chimes, barks & toasts', opts: [true, false], labels: { true: 'On 🔊', false: 'Off 🔇' } },
   { id: 'quality', group: 'graphics', name: 'Graphics quality', desc: 'Low helps slow devices', opts: ['high', 'low'], labels: { high: 'High ✨', low: 'Low ⚡' } },
+  { id: 'artStyle', group: 'graphics', name: 'Art style', desc: 'Papercraft: cut-out edges, paper tones, faceted shapes', opts: ['storybook', 'papercraft'], labels: { storybook: 'Storybook 📖', papercraft: 'Papercraft diorama 🏺' } },
   { id: 'hero', group: 'gameplay', name: 'Traveler', desc: 'Pip the Sprout Keeper or Nova the Starlight Explorer', opts: ['pip', 'nova'], labels: { pip: 'Pip 🌱', nova: 'Nova ⭐' } },
   { id: 'cam', group: 'camera', name: 'Camera orbit speed', desc: 'Mouse-drag sensitivity', opts: ['slow', 'normal', 'fast'], labels: { slow: 'Slow', normal: 'Normal', fast: 'Fast' } },
   { id: 'cameraDistance', group: 'camera', name: 'Camera distance', desc: 'Follow-camera framing', opts: [0.4, 0.5, 0.7, 1.0], labels: { 0.4: 'Very close', 0.5: 'Close', 0.7: 'Medium', 1: 'Wide' } },
@@ -14337,7 +14664,7 @@ const SETTINGS_DEFS = [
   { id: 'thieves', group: 'gameplay', name: 'Thieves & rustlers', desc: 'Night robber and poacher encounters', opts: [true, false], labels: { true: 'On 🥷', false: 'Off 🕊️' } },
   { id: 'permadeath', group: 'gameplay', name: 'Permadeath', desc: 'No respawn after death — return to title', opts: [false, true], labels: { false: 'Off', true: 'On 💀' } },
 ];
-let settings = { sound: true, quality: 'high', hero: 'pip', cam: 'normal', cameraDistance: 0.5, autosave: true, cursor: true, difficulty: 'standard', effects: 'full', textSize: 'normal', contrast: 'normal', hazardPause: false, hazardIcons: 'emoji', harshWeather: true, thieves: true, permadeath: false };
+let settings = { sound: true, quality: 'high', artStyle: 'storybook', hero: 'pip', cam: 'normal', cameraDistance: 0.5, autosave: true, cursor: true, difficulty: 'standard', effects: 'full', textSize: 'normal', contrast: 'normal', hazardPause: false, hazardIcons: 'emoji', harshWeather: true, thieves: true, permadeath: false };
 try { Object.assign(settings, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch { /* fresh */ }
 function persistSettings() { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* private mode */ } }
 function applySettings() {
@@ -14346,6 +14673,8 @@ function applySettings() {
   if (sb) sb.textContent = muted ? '🔇' : '🔊';
   try { renderer.setPixelRatio(settings.quality === 'low' ? 1 : Math.min(devicePixelRatio, 1.5)); } catch { /* headless */ }
   try { composer.setPixelRatio(renderer.getPixelRatio()); composer.setSize(innerWidth, innerHeight); } catch { /* headless */ }
+  updatePaperTexel();
+  applyArtStyle();
   try {
     const shadowSize = settings.quality === 'low' ? 1024 : 2048;
     if (sun.shadow.mapSize.x !== shadowSize) {
@@ -14367,6 +14696,27 @@ function applySettings() {
     document.body.classList.toggle('text-large', settings.textSize === 'large');
     document.body.classList.toggle('contrast-high', settings.contrast === 'high');
   } catch { /* headless */ }
+}
+// Papercraft diorama art style: posterized paper shading in the post stack
+// plus faceted (flat-shaded) surfaces for the cut-paper look.
+function setPapercraftShading(on) {
+  try {
+    scene.traverse((o) => {
+      const m = o.material;
+      if (!m) return;
+      for (const mat of (Array.isArray(m) ? m : [m])) {
+        if (!mat || !('flatShading' in mat)) continue;
+        if (mat.userData.__origFlat === undefined) mat.userData.__origFlat = !!mat.flatShading;
+        const want = on ? true : mat.userData.__origFlat;
+        if (mat.flatShading !== want) { mat.flatShading = want; mat.needsUpdate = true; }
+      }
+    });
+  } catch { /* headless */ }
+}
+function applyArtStyle() {
+  const paper = settings.artStyle === 'papercraft';
+  try { paperPass.uniforms.uAmount.value = paper ? 1 : 0; } catch { /* headless */ }
+  setPapercraftShading(paper);
 }
 function camFactor() { return settings.cam === 'slow' ? 0.5 : (settings.cam === 'fast' ? 2 : 1); }
 function applyFollowZoom() {
@@ -14779,6 +15129,481 @@ function tryDash() {
   chime(900);
   return true;
 }
+
+// ==================== SIMULATION MODE (autopilot explorer) ====================
+// The explorer plays itself: it reads the active trail quest, gathers what the
+// step needs, builds at the homestead, trades, researches, fishes, sleeps and
+// claims rewards — then keeps going. Any WASD key or canvas click hands control
+// straight back to the player.
+const Simulation = { on: false, speed: 1, plan: 'Idle', thinkT: 0, saveT: 30, stuckT: 0, stuckPos: null, fishCd: 0, simFromTitle: false, stallT: 0, stallCount: 0, stallPos: null, blacklist: {} };
+function simPlan(text) {
+  if (!text || Simulation.plan === text) return;
+  Simulation.plan = text;
+  const el = document.getElementById('sim-plan');
+  if (el) el.textContent = text;
+}
+function simRefreshHud() {
+  const chip = document.getElementById('sim-status');
+  if (chip) chip.classList.toggle('hidden', !Simulation.on);
+  for (const b of document.querySelectorAll('[data-sim-speed]')) {
+    b.classList.toggle('on', Simulation.on && Number(b.dataset.simSpeed) === Simulation.speed);
+  }
+  const pb = document.getElementById('btn-simulation-pause');
+  if (pb) pb.textContent = Simulation.on ? 'Stop Simulation ⏹️' : 'Simulation Mode 🤖';
+}
+function setSimulation(on, speed) {
+  if (on) {
+    if (!started) { toast('🤖 Simulation needs a loaded game first.'); return false; }
+    if (speed) Simulation.speed = Math.max(1, Math.min(4, Number(speed) || 1));
+    Simulation.on = true;
+    Simulation.thinkT = 0;
+    try { closeTrade(); closeBuild(); closeWorkshop(); closeAlmanac(); closeLoadout(); closeBounty(); toggleJournal(false); } catch { /* noop */ }
+    try { if (placement) cancelPlacement(true); } catch { /* noop */ }
+    document.getElementById('pause-overlay')?.classList.add('hidden');
+    paused = false;
+    simPlan('Taking stock…');
+    simRefreshHud();
+    toast('🤖 Simulation mode — the explorer plays itself. WASD or click to take control.');
+    chime(760);
+    return true;
+  }
+  return stopSimulation();
+}
+function stopSimulation(reason) {
+  if (!Simulation.on) return false;
+  Simulation.on = false;
+  try { clearAutoTask(); } catch { /* noop */ }
+  try { if (placement) cancelPlacement(true); } catch { /* noop */ }
+  simRefreshHud();
+  if (reason !== 'silent') toast('🤖 Simulation stopped — you have control.');
+  chime(420);
+  return true;
+}
+function simLabelOf(it) {
+  try { return typeof it.label === 'function' ? it.label() : (it.label || it.kind || 'something'); } catch { return it.kind || 'something'; }
+}
+function simNearest(pred) {
+  let best = null, bd = Infinity;
+  for (const it of interactables) {
+    if (!it || !it.pos || !pred(it)) continue;
+    if (it.id && Simulation.blacklist[it.id] > performance.now()) continue;
+    if (it.bear && it.bear.dead) continue;
+    if (it.wolf && it.wolf.hp <= 0) continue;
+    const d = player.position.distanceTo(it.pos);
+    if (d < bd) { bd = d; best = it; }
+  }
+  return best ? { it: best, d: bd } : null;
+}
+function simWalkTo(it, label) {
+  if (!it || !it.pos) return false;
+  if (activeTask?.interact !== it) setAutoTask(it);
+  simPlan(label || `Heading to ${simLabelOf(it)}`);
+  return player.position.distanceTo(it.pos) <= (((it.radius || 3.6) + 1.3));
+}
+function simUseNow(it, label) {
+  if (!it) return false;
+  const reach = (it.radius || 3.6) + 1.3;
+  if (player.position.distanceTo(it.pos) > reach) { simWalkTo(it, label); return true; }
+  try { (it.onUse || onUse)(it); } catch { /* noop */ }
+  simPlan(label || simLabelOf(it));
+  return true;
+}
+function simGatherItem(item, label) {
+  if (item === 'wood' && !hasAxe) return false;
+  if (item === 'stone' && !hasTech('hand-tools')) {
+    const t = TECH.find((x) => x.id === 'hand-tools');
+    if (t && techAvailable(t).ok) { startResearch('hand-tools'); simPlan('Researching Hand Tools…'); return true; }
+    if (t) {
+      // bench busy (or insight short): don't just stand here — let the caller
+      // fall back to other useful work while the research finishes
+      simPlan(`Hand Tools: ${techAvailable(t).why}`);
+      return false;
+    }
+  }
+  const found = simNearest((it) => {
+    if (!it.node || it.node.item !== item) return false;
+    return !it.node.depleted || (it.node.fallRoot && it.node.trunkStock > 0);
+  });
+  if (!found) { simPlan(`Looking for ${item}…`); return false; }
+  simWalkTo(found.it, label || `Gathering ${item}…`);
+  return true;
+}
+function simBuild(id, label) {
+  const b = BUILD_DEFS.find((x) => x.id === id);
+  if (!b) return false;
+  if (activeBuild || Home.build) { simPlan('Finishing the current structure…'); return true; }
+  const aff = buildAfford(b);
+  if (!aff.ok) {
+    const miss = Object.entries(b.cost).find(([k, n]) => (inv[k] || 0) < n);
+    if (miss && miss[0] === 'gold') { simPlan(`${label || b.name} — earning gold…`); return simIncomeStep(); }
+    if (miss) {
+      simPlan(`${label || b.name} — gathering ${miss[0]}…`);
+      if (simGatherItem(miss[0])) return true;
+      return simGenericStep() || true; // e.g. bench busy: go do something useful meanwhile
+    }
+    simPlan(`${b.name}: ${aff.why}`);
+    return true;
+  }
+  openBuild();
+  const ok = doBuild(b);
+  if (placement) {
+    const base = SITE_DEFAULTS[placement.key] || { lat: HOME.lat, lon: HOME.lon };
+    const offs = [[0, 0], [1.6, 0], [-1.6, 0], [0, 1.6], [0, -1.6], [2.6, 2], [-2.6, -1.6]];
+    let placed = false;
+    for (const [dla, dlo] of offs) {
+      if (placeSiteAt(base.lat + dla, base.lon + dlo)) { placed = true; break; }
+      if (!placement) break;
+    }
+    if (placement) cancelPlacement(true);
+    try { closeBuild(); } catch { /* noop */ }
+    simPlan(placed ? `${b.name} under way…` : `${b.name} site chosen…`);
+    return true;
+  }
+  try { closeBuild(); } catch { /* noop */ }
+  simPlan(ok ? `${b.name} done.` : `${label || b.name}…`);
+  return true;
+}
+function simTrade(npcId, tradeId, label) {
+  const n = NPCS.find((x) => x.id === npcId);
+  const t = n?.trades?.find((x) => x.id === tradeId);
+  if (!n || !t) return false;
+  const aff = tradeAfford(n, t);
+  if (!aff.ok) { simPlan(`${t.blurb} — ${aff.why}`); return true; }
+  const d = player.position.distanceTo(n.mesh.position);
+  if (d > 6) {
+    clearAutoTask();
+    moveTargetN = n.mesh.position.clone().normalize();
+    simPlan(label || `Heading to ${n.name}…`);
+    return true;
+  }
+  clearAutoTask();
+  openTrade(n);
+  doTrade(n, t);
+  try { closeTrade(); } catch { /* noop */ }
+  simPlan(label || `Trading with ${n.name}…`);
+  return true;
+}
+function simClaimRewards() {
+  for (const c of Life.dailyContracts || []) {
+    if (!c.claimed && dailyProgress(c) >= c.need) { claimDaily(c); simPlan('Claiming a finished contract…'); return true; }
+  }
+  for (const b of BOUNTIES) {
+    if (!BountyClaimed[b.id] && (b.get() || 0) >= b.target) { claimBounty(b.id); simPlan('Claiming a bounty…'); return true; }
+  }
+  for (const w of WANTED) {
+    if (Threats.wanted?.[w.name] === 'captured') { claimWanted(w.name); simPlan('Delivering a captured outlaw…'); return true; }
+  }
+  return false;
+}
+function simResearchStep() {
+  if (!Research.queue || !Research.queued) {
+    const t = TECH.find((x) => !hasTech(x.id) && techAvailable(x).ok);
+    if (t) { startResearch(t.id); simPlan(`Researching ${t.name}…`); return true; }
+  }
+  if (Research.queue) { simPlan(`Researching ${TECH.find((x) => x.id === Research.queue.id)?.name || '…'}…`); return false; }
+  const next = TECH.find((x) => !hasTech(x.id) && x.req.every(hasTech));
+  if (next) {
+    for (const [k, need] of Object.entries(next.cost)) {
+      if ((inv[k] || 0) < need) { simPlan(`${next.name} — gathering ${k}…`); return simGatherItem(k) || true; }
+    }
+    if (Research.insight < next.insight) { simPlan(`${next.name} — earning insight…`); return false; }
+  }
+  return false;
+}
+function simFishStep() {
+  if (FishGame.active) { simPlan('Reeling in a rare catch…'); return true; }
+  const found = simNearest((it) => it.id === 'fish' || String(it.id || '').startsWith('fishzone-'));
+  if (!found) return false;
+  if (fishStage === 1 && found.d < 7) {
+    try { found.it.onUse(found.it); } catch { /* noop */ }
+    simPlan('Reeling in…');
+    return true;
+  }
+  simWalkTo(found.it, 'Heading out to fish…');
+  return true;
+}
+function simIncomeStep() {
+  if (simClaimRewards()) return true;
+  const stall = BUILD_DEFS.find((x) => x.id === 'stall');
+  if (stall && !Home.stall && buildAfford(stall).ok) return simBuild('stall', 'Raising a market stall');
+  const cinder = NPCS.find((x) => x.id === 'cinder');
+  if (cinder && player.position.distanceTo(cinder.mesh.position) < 8 && (inv.stone || 0) >= 2) {
+    return simTrade('cinder', 'stone-gold', 'Trading stone for gold…');
+  }
+  if ((inv.stone || 0) < 4) { if (simGatherItem('stone', 'Mining stone to sell…')) return true; }
+  if (cinder) {
+    moveTargetN = cinder.mesh.position.clone().normalize();
+    simPlan('Heading to Cinder to sell stone…');
+    return true;
+  }
+  return true;
+}
+function simGenericStep() {
+  if (simResearchStep()) return true;
+  const barnIt = interactables.find((x) => x.id === 'home-barn');
+  if (barnIt && Home.barn && animals.some((a) => !a.fed)) { simWalkTo(barnIt, 'Feeding the herd…'); return true; }
+  const thirsty = interactables.find((x) => String(x.id || '').startsWith('plot') && Home.plots[Number(String(x.id).slice(4))]?.crop && !Home.plots[Number(String(x.id).slice(4))]?.water);
+  if (thirsty) { simWalkTo(thirsty, 'Watering the crops…'); return true; }
+  const foodTotal = (inv.food || 0) + (inv.fish || 0) + (inv.meat || 0) + (inv.meal || 0);
+  if (foodTotal < 4) { if (simGatherItem('food', 'Foraging food…')) return true; }
+  if ((inv.wood || 0) < 6) { if (simGatherItem('wood', 'Stocking wood…')) return true; }
+  if ((inv.stone || 0) < 4) { if (simGatherItem('stone', 'Stocking stone…')) return true; }
+  if (simFishStep()) return true;
+  return false;
+}
+function simWonderStep(qid) {
+  const it = interactables.find((x) => x.id === qid);
+  if (!it) return false;
+  simWalkTo(it, `Working on ${simLabelOf(it)}…`);
+  return true;
+}
+function simPlotStep() {
+  if (!Home.plots.some((p) => p.bought)) return simBuild('plot0', 'Tilling a field plot…');
+  const it = interactables.find((x) => x.id === 'plot0');
+  if (!it) return false;
+  return simUseNow(it, 'Tending the field plot…');
+}
+function simQuestStep(step) {
+  const id = step.id;
+  switch (id) {
+    case 'smith-fruit':
+      if ((inv.food || 0) >= 5) return false;
+      return simGatherItem('food', 'Gathering fruit for Cinder…') || simFishStep() || true;
+    case 'smith-axe':
+      if ((inv.food || 0) < 5) return simGatherItem('food', 'Gathering fruit for the axe…') || true;
+      return simTrade('cinder', 'forge-axe', 'Trading fruit for a hand axe…');
+    case 'camp-wood':
+      return (inv.wood || 0) >= 3 ? false : (simGatherItem('wood', 'Gathering wood for camp…') || simGenericStep() || true);
+    case 'camp-fire': return simBuild('campfire', 'Lighting the campfire');
+    case 'camp-tent': return Home.tent || Home.house > 0 ? false : simBuild('tent', 'Pitching the tent');
+    case 'night-sleep': {
+      if (!shelterBuilt()) return simBuild('tent', 'Pitching a tent to sleep in');
+      const bed = interactables.find((x) => x.id === 'home-bed');
+      if (bed) { simWalkTo(bed, 'Heading to sleep…'); return true; }
+      sleepUntilMorning();
+      return true;
+    }
+    case 'night-meal': {
+      if ((Life.stats.meals || 0) >= 1) return false;
+      const prod = (inv.food || 0) + (inv.fish || 0) + (inv.meat || 0) + (inv.egg || 0) + (inv.milk || 0);
+      if ((inv.meal || 0) > 0) { eatFood(); simPlan('Eating a hearty meal…'); return true; }
+      if (Home.campfire && prod >= 2) {
+        const fire = interactables.find((x) => x.id === 'home-fire');
+        if (fire) { simWalkTo(fire, 'Cooking at the campfire…'); return true; }
+        cookMeal();
+        return true;
+      }
+      return simGatherItem('food', 'Finding food to cook…') || simFishStep() || true;
+    }
+    case 'roots-house':
+      if (Home.house >= 2) return false;
+      if (Home.house === 0) {
+        if (!Home.tent) return simBuild('tent', 'Pitching a tent first');
+        return simBuild('hut', 'Raising the mud hut');
+      }
+      return simBuild('house1', 'Building the farmhouse');
+    case 'roots-well':
+      if (!wellUnlocked()) { const bed = interactables.find((x) => x.id === 'home-bed'); if (bed) { simWalkTo(bed, 'Sleeping to unlock the well…'); return true; } return true; }
+      return simBuild('well', 'Digging the stone well');
+    case 'roots-harvest':
+    case 'harvest-reach':
+    case 'harvest-1':
+    case 'harvest-2':
+    case 'harvest-3':
+      return simPlotStep();
+    case 'flame-reach': case 'flame-1': case 'flame-2': case 'flame-3': return simWonderStep('flame');
+    case 'oasis-reach': case 'oasis-1': case 'oasis-2': case 'oasis-3': return simWonderStep('oasis');
+    case 'bell-reach': case 'bell-ring': return simWonderStep('bell');
+    case 'light-reach': case 'light-lit': return simWonderStep('light');
+    case 'scan-reach': case 'scan-done': return simWonderStep('scan');
+    case 'aurora-reach': case 'aurora-done': return simWonderStep('aurora');
+    case 'prosper-barn': return simBuild('barn1', 'Raising the barn');
+    case 'prosper-hand':
+      if (!Home.cabin) return simBuild('cabin', 'Building a worker cabin');
+      if ((inv.gold || 0) < 5) return simIncomeStep();
+      return simBuild('hire', 'Hiring a farmhand');
+    case 'prosper-gold': case 'legacy-gold': return simIncomeStep();
+    case 'family-marry': {
+      if (Life.spouse) return false;
+      const marina = NPCS.find((x) => x.id === 'marina');
+      if (!marina) return false;
+      if (!Life.ring) {
+        if (Home.house < 2) return simBuild('house1', 'Building the farmhouse for the ring…');
+        if ((inv.gold || 0) < 5 || (inv.stone || 0) < 2) return simIncomeStep();
+        return simBuild('ring', 'Forging the sunstone ring');
+      }
+      const d = player.position.distanceTo(marina.mesh.position);
+      if (d > 6) { moveTargetN = marina.mesh.position.clone().normalize(); simPlan('Heading to Marina…'); return true; }
+      if ((marina.hearts || 0) >= 4) { proposeTo(marina); simPlan('Proposing to Marina…'); return true; }
+      if ((inv.food || 0) < 1) return simGatherItem('food', 'Foraging a gift for Marina…') || true;
+      if ((Life.lastGift[marina.id] ?? -1) === Life.day) {
+        simPlan('Marina already has today’s gift — off to other work…');
+        return simGenericStep() || true;
+      }
+      giveGift(marina);
+      simPlan('Winning Marina’s heart…');
+      return true;
+    }
+    case 'family-child': return simBuild('child', 'Welcoming a child');
+    case 'legacy-house':
+      if (Home.house >= 3) return false;
+      if (Home.house < 2) return simBuild('house1', 'Building the farmhouse');
+      return simBuild('house2', 'Building the big farmhouse + cellar');
+    case 'legacy-teen': case 'legacy-storm':
+      simPlan('Living the homestead life while time passes…');
+      return simGenericStep() || true;
+    case 'retire-done': {
+      try {
+        if (hearthRetireReady()) { retireToHeir(); simPlan('Passing the axe to the heir…'); return true; }
+      } catch { /* noop */ }
+      simPlan('Preparing the heirloom legacy…');
+      return simGenericStep() || true;
+    }
+    default:
+      return false;
+  }
+}
+function simThink() {
+  if (!started || paused) return;
+  if (playerDead) { simPlan('Down… recovering at the last save.'); return; }
+  if (sleeping) { simPlan('Sleeping until dawn…'); return; }
+  try { if (placement) cancelPlacement(true); } catch { /* noop */ }
+  if (activeBuild?.interact) { simWalkTo(activeBuild.interact, 'Building…'); return; }
+  if (pendingTrait && pendingTrait.length) {
+    try { chooseTrait(pendingTrait[0]); } catch { /* noop */ }
+    simPlan('Choosing a life trait…');
+    return;
+  }
+  try {
+    if (!document.getElementById('chapter-card')?.classList.contains('hidden')) closeChapterCard();
+    if (npcOpen) closeTrade();
+    if (workshopOpen) closeWorkshop();
+    if (almanacOpen) closeAlmanac();
+    if (loadoutOpen) closeLoadout();
+    if (buildOpen) closeBuild();
+    if (bountyOpen) closeBounty();
+  } catch { /* noop */ }
+  if (inBoat) {
+    simPlan('At sea — heading back to shore…');
+    const land = nearestLand(boatN);
+    if (land) leaveBoat();
+    else moveTargetN = latLonToVec3(-17.6, 56, 0).normalize(); // sail for the dock shore
+    return;
+  }
+  if (packSize() < packCap() && groundCrates.length) {
+    const c = simNearest((it) => it.crate && it.crate.count > 0);
+    if (c && c.d < 25) { simUseNow(c.it, 'Picking up a dropped crate…'); return; }
+  }
+  if (FishGame.active) { simPlan('Reeling in a rare catch…'); return; }
+  if (meters.health < 50 && (inv.remedy || 0) > 0) { useRemedy(); simPlan('Treating wounds…'); return; }
+  const hasFood = ['meal', 'meat', 'milk', 'food', 'fish', 'egg'].some((k) => (inv[k] || 0) > 0);
+  if ((meters.hunger ?? 100) < 60) {
+    if (hasFood) { eatFood(); simPlan('Eating…'); return; }
+    if (simGatherItem('food', 'Foraging food…')) return;
+  }
+  if (isNight() && shelterBuilt()) {
+    const bed = interactables.find((x) => x.id === 'home-bed');
+    if (bed) { simWalkTo(bed, 'Sleeping until dawn…'); return; }
+    sleepUntilMorning();
+    return;
+  }
+  if (simClaimRewards()) return;
+  if (shelterBuilt() && packSize() >= packCap() - 1) {
+    const st = interactables.find((x) => x.id === 'home-storage');
+    if (st) {
+      if (player.position.distanceTo(st.pos) < 7) {
+        const moved = depositAllItems(true);
+        simPlan(moved > 0 ? 'Stashing bulk goods at shelter…' : 'Pack is full of travel goods…');
+        if (moved > 0) return;
+      } else { simWalkTo(st, 'Heading home to stash the pack…'); return; }
+    }
+  }
+  const q = QUESTS[questIndex];
+  const step = q?.subs.find((s) => !questSubDone(s));
+  if (step && simQuestStep(step)) return;
+  if (simGenericStep()) return;
+  simPlan(q ? `Following: ${q.title}` : 'Exploring the little planet…');
+}
+function updateSimulation(dt) {
+  if (!Simulation.on) return;
+  // per-frame reflexes: rare-fish window and the gather sweet spot
+  if (FishGame.active) {
+    Simulation.fishCd -= dt;
+    if (Simulation.fishCd <= 0 && FishGame.pos >= FishGame.sweetMin && FishGame.pos <= FishGame.sweetMax) {
+      Simulation.fishCd = 0.12;
+      fishGameTap();
+    }
+  }
+  if (chopT > 0 && !gatherTapLock && chopT >= CHOP_IMPACT - 0.13 && chopT <= CHOP_IMPACT + 0.13) {
+    try { tryGatherTiming(); } catch { /* noop */ }
+  }
+  // stall watchdog: if the hero barely moved for several seconds while the
+  // plan expects progress, escalate — rethink, pathfind nudge, then blacklist
+  // the offending target so the planner picks something else.
+  if (!playerDead && !sleeping && !FishGame.active) {
+    if (!Simulation.stallPos) Simulation.stallPos = player.position.clone();
+    Simulation.stallT += dt;
+    if (Simulation.stallT > 4) {
+      const moved = player.position.distanceTo(Simulation.stallPos);
+      const busy = ['Sleeping', 'Choosing a life trait', 'Reeling in', 'Treating wounds', 'Eating', 'Researching'].some((p) => Simulation.plan.startsWith(p));
+      if (moved > 1.2 || busy) Simulation.stallCount = 0;
+      else Simulation.stallCount++;
+      Simulation.stallT = 0;
+      Simulation.stallPos = player.position.clone();
+      if (Simulation.stallCount === 2) {
+        try { clearAutoTask(); } catch { /* noop */ }
+        simPlan('Rethinking…');
+      } else if (Simulation.stallCount === 3) {
+        try {
+          const tp = (activeTask?.interact?.pos || homeSpot(HOME.lat, HOME.lon, 0)).clone().normalize();
+          playerPos = tp.clone().multiplyScalar(R + heightFor(tp) + 0.1);
+          snapFollowCamera();
+          simPlan('Finding the path…');
+        } catch { /* noop */ }
+      } else if (Simulation.stallCount >= 4) {
+        const tid = activeTask?.interact?.id;
+        if (tid) Simulation.blacklist[tid] = performance.now() + 30000;
+        try { clearAutoTask(); } catch { /* noop */ }
+        Simulation.stallCount = 0;
+        simPlan('Trying a different approach…');
+      }
+    }
+  } else {
+    Simulation.stallT = 0;
+    Simulation.stallCount = 0;
+    if (Simulation.stallPos) Simulation.stallPos.copy(player.position);
+  }
+  Simulation.saveT -= dt;
+  if (Simulation.saveT <= 0) { Simulation.saveT = 45; try { saveCheckpoint(); } catch { /* noop */ } }
+  Simulation.thinkT -= dt;
+  if (Simulation.thinkT <= 0) { Simulation.thinkT = 0.35; simThink(); }
+}
+tickers.push((t, dt) => updateSimulation(dt));
+document.getElementById('sim-stop')?.addEventListener('click', (e) => { e.stopPropagation(); stopSimulation(); });
+for (const b of document.querySelectorAll('[data-sim-speed]')) {
+  b.addEventListener('pointerdown', (e) => e.stopPropagation());
+  b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    Simulation.speed = Math.max(1, Math.min(4, Number(b.dataset.simSpeed) || 1));
+    simRefreshHud();
+    toast(`🤖 Simulation speed ${Simulation.speed}×`);
+  });
+}
+document.getElementById('btn-simulation-pause')?.addEventListener('click', () => {
+  if (Simulation.on) { stopSimulation(); resumeGame(); }
+  else { resumeGame(); setSimulation(true); }
+});
+document.getElementById('btn-simulation')?.addEventListener('click', () => {
+  Simulation.simFromTitle = true;
+  if (anySaves()) openSlots('load');
+  else openSlots('new');
+  toast('🤖 Simulation starts after you pick a save slot.');
+});
+addEventListener('keydown', (e) => {
+  if (!Simulation.on) return;
+  if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) stopSimulation();
+});
+canvas.addEventListener('pointerdown', (e) => { if (Simulation.on) stopSimulation(); }, true);
 // soft blob shadow + cream-gold origami foot ring to ground the hero
 const heroShadow = new THREE.Mesh(
   new THREE.CircleGeometry(0.85, 16).rotateX(-Math.PI / 2),
@@ -14894,10 +15719,11 @@ function startGame(fresh) {
   questResume();
 }
 function showTitle() {
+  try { if (Simulation.on) stopSimulation('silent'); } catch { /* early boot */ }
   started = false; paused = true;
   try { fogShroud.visible = false; } catch { /* early boot */ }
   questHide();
-  closeTrade(); closeBuild(); toggleJournal(false);
+  closeTrade(); closeBuild(); closeStorage(); toggleJournal(false);
   closeWorkshop(); closeAlmanac(); closeLoadout(); closeTraitChoice(); closeRobber(); closeBounty();
   document.getElementById('chapter-card').classList.add('hidden');
   document.getElementById('help-overlay').classList.add('hidden');
@@ -14938,10 +15764,12 @@ function renderSlots() {
     }</div>`;
     b.onclick = () => {
       if (slotMode === 'load') {
+        if (Simulation.simFromTitle) sessionStorage.setItem('lp-sim', '1');
         sessionStorage.setItem('lp-boot-load', String(i));
         location.reload();
       } else {
         if (!info.empty && armSlot !== i) { armSlot = i; renderSlots(); return; }
+        if (Simulation.simFromTitle) sessionStorage.setItem('lp-sim', '1');
         try { localStorage.removeItem(slotKey(i)); } catch { /* private mode */ }
         sessionStorage.setItem('lp-boot-new', String(i));
         location.reload();
@@ -14968,7 +15796,7 @@ function renderSlots() {
 function openPause() {
   if (!started) return;
   paused = true;
-  closeTrade(); closeBuild(); toggleJournal(false);
+  closeTrade(); closeBuild(); closeStorage(); toggleJournal(false);
   const m = slotSummary(activeSlot);
   document.getElementById('pause-sub').textContent = `${m.meta} · Autosave ${settings.autosave ? 'on 💾' : 'off ✋'}`;
   document.getElementById('pause-overlay').classList.remove('hidden');
@@ -15591,6 +16419,7 @@ function handleEscape() {
     closeWorkshop(); closeAlmanac(); closeLoadout(); closeTraitChoice(); closeRobber(); closeBounty();
     return;
   }
+  if (storageOpen) { closeStorage(); return; }
   if (npcOpen || buildOpen) { closeTrade(); closeBuild(); return; }
   if (vis('controls-overlay')) { closeControls(); return; }
   if (vis('settings-overlay')) { closeSettings(); return; }
@@ -15610,14 +16439,18 @@ try {
   if (bootNew !== null && bootNew !== undefined) {
     activeSlot = Math.min(SLOT_COUNT - 1, Math.max(0, parseInt(bootNew) || 0));
     startGame(true);
+    if (sessionStorage.getItem('lp-sim')) { sessionStorage.removeItem('lp-sim'); setSimulation(true); }
   } else if (bootLoad !== null && bootLoad !== undefined) {
     activeSlot = Math.min(SLOT_COUNT - 1, Math.max(0, parseInt(bootLoad) || 0));
     const prev = loadSave();
     if (prev && (prev.v === 1 || prev.v === 2)) {
       // defer one frame: wonders/bridges/reef visuals all exist by now
       setTimeout(() => {
-        if (applySave(prev, false)) { startGame(false); toast('🧭 Welcome back — save restored.'); }
-        else showTitle();
+        if (applySave(prev, false)) {
+          startGame(false);
+          toast('🧭 Welcome back — save restored.');
+          if (sessionStorage.getItem('lp-sim')) { sessionStorage.removeItem('lp-sim'); setSimulation(true); }
+        } else showTitle();
       }, 50);
     } else showTitle();
   } else showTitle();
@@ -15683,6 +16516,9 @@ Object.assign(window.__lp, {
   reputation: { value: () => Threats.reputation || 0, tier: repTier, rebate: reputationRebate },
   sfx: { log: sfxLog, weather: weatherSound, footstep: sfxFootstep, swim: sfxSwim, row: sfxRow, swing: sfxSwing, hit: sfxHit, hurt: sfxHurt, bird: sfxBird, roar: sfxRoar, croc: sfxCroc, bear: sfxBear, wolf: sfxWolfHowl, whale: sfxWhale, dolphin: sfxDolphin, shark: sfxShark, orca: sfxOrca, traveller: sfxTraveller, motif: sfxMotif },
   waypoint: { dropAt: (lat, lon) => { const n = latLonToVec3(lat, lon, 0).normalize(); placeWaypoint(n.clone().multiplyScalar(R + heightFor(n))); }, toggle: toggleGlobePin, get: () => waypointPos ? waypointPos.toArray() : null },
+  sim: { state: () => ({ on: Simulation.on, speed: Simulation.speed, plan: Simulation.plan }), start: (sp) => setSimulation(true, sp), stop: () => stopSimulation(), think: simThink },
+  storage: { store: shelterStore, cap: storageCap, used: storageUsed, open: openStorage, close: closeStorage, deposit: depositItem, withdraw: withdrawItem, depositAll: depositAllItems, withdrawAll: withdrawAllItems },
+  crates: { list: groundCrates, drop: dropCrate, spawn: spawnCrate, take: takeCrate, clear: clearAllCrates },
   chart: { percent: () => Chart.percent, fog: fogCompletion, check: checkChartMilestones, perks: applyChartPerks, milestones: () => ({ ...(Life.chartMilestones || {}) }) },
   legacy: { score: legacyScore, story: lifeStorySummary, parts: legacyScoreParts },
   journal: { open: toggleJournal, tab: (t) => { journalTab = t; renderJournal(); } },
@@ -15750,7 +16586,7 @@ Object.defineProperties(window.__lp, {
  // ---------- input ----------
 const keys = {};
 addEventListener('keydown', (e) => {
-  if (['Space', 'Tab', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'KeyM', 'KeyP', 'KeyF', 'KeyR', 'KeyH', 'KeyJ', 'KeyK', 'KeyN', 'KeyL', 'KeyX', 'KeyB', 'KeyC', 'Digit1', 'Digit2', 'Digit3', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+  if (['Space', 'Tab', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'KeyM', 'KeyP', 'KeyV', 'KeyF', 'KeyR', 'KeyH', 'KeyJ', 'KeyK', 'KeyN', 'KeyL', 'KeyX', 'KeyB', 'KeyC', 'Digit1', 'Digit2', 'Digit3', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
   keys[e.code] = true;
   if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) {
     moveTargetN = null; // manual steering cancels click-to-move
@@ -15791,6 +16627,7 @@ addEventListener('keydown', (e) => {
   if (e.code === 'KeyH' && !playerDead && !npcOpen) { if (placement) cancelPlacement(); else buildOpen ? closeBuild() : openBuild(); }
   if (e.code === 'KeyM') toggleGlobe();
   if (e.code === 'KeyP') toggleGlobePin();
+  if (e.code === 'KeyV' && !playerDead) { toggleStorageNearShelter(); return; }
   if (e.code === 'KeyJ') toggleJournal();
 });
 addEventListener('keyup', (e) => (keys[e.code] = false));
@@ -16829,6 +17666,8 @@ function animate() {
   }
   const t = clock.elapsedTime;
   if (paused) { orbitYaw += dt * 0.04; hideContextCursor(); composer.render(); return; } // menu vista: slow drift
+  const simScale = (typeof Simulation !== 'undefined' && Simulation.on) ? (Simulation.speed || 1) : 1;
+  if (simScale !== 1) dt = Math.min(0.12, dt * simScale);
   // Adaptive safety: if the first seconds are slow, drop to 1× pixel density
   // before the player notices the stutter.
   if (!document.hidden) {
