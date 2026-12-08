@@ -53,15 +53,74 @@ composer.setSize(innerWidth, innerHeight);
 composer.addPass(new RenderPass(scene, camera));
 composer.addPass(new OutputPass());
 
-// Papercraft diorama style: posterized paper colors, dark cut-out edges and a
-// light paper grain over the finished image. uAmount blends it in.
+// Shared reactive uniform driving world-space cardstock textures, watercolor
+// biome palettes, matte teal paper water, and clean craft-paper sky.
+const paperMatUniforms = { uPaper: { value: 0 } };
+
+// Geometry-aware G-buffer (viewNormal * tag, linearDepth) for Papercraft mode:
+// tag = 1.0 for solid 3D props (trees, cottages, rocks, animals, hero),
+// tag = 0.5 for smooth terrain, and (0,0,0,0) for sky/clouds/water/grass.
+// Separating geometry silhouettes from textures/sky gives razor-clean cut-paper
+// cream rims and warm sepia ink outlines with zero banding or muddy noise.
+const paperGTarget = new THREE.WebGLRenderTarget(1, 1, {
+  type: THREE.HalfFloatType,
+  minFilter: THREE.NearestFilter,
+  magFilter: THREE.NearestFilter,
+  depthBuffer: true,
+});
+function makePaperGMat(tag) {
+  return new THREE.ShaderMaterial({
+    uniforms: { uTag: { value: tag } },
+    side: THREE.DoubleSide,
+    vertexShader: `
+      #include <common>
+      #include <morphtarget_pars_vertex>
+      #include <skinning_pars_vertex>
+      varying vec3 vViewNormal;
+      varying float vLinearDepth;
+      void main() {
+        #include <beginnormal_vertex>
+        #include <morphnormal_vertex>
+        #include <skinbase_vertex>
+        #include <skinnormal_vertex>
+        #include <defaultnormal_vertex>
+        vViewNormal = normalize(transformedNormal);
+        #include <begin_vertex>
+        #include <morphtarget_vertex>
+        #include <skinning_vertex>
+        #include <project_vertex>
+        vLinearDepth = -mvPosition.z;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTag;
+      varying vec3 vViewNormal;
+      varying float vLinearDepth;
+      void main() {
+        vec3 n = normalize(vViewNormal);
+        if (!gl_FrontFacing) n = -n;
+        gl_FragColor = vec4(n * uTag, vLinearDepth);
+      }
+    `,
+  });
+}
+const paperPropGMat = makePaperGMat(1.0);
+const paperTerrainGMat = makePaperGMat(0.5);
+
+// Papercraft diorama composite pass: adds the signature scissor-cut cardstock
+// look from the reference video — a crisp pale cream paper-core rim right inside
+// each prop silhouette, a fine warm sepia ink contour right outside it, and
+// delicate fold-crease accents on sharp cardstock corners — while leaving sky,
+// clouds, stars, water ripples, and smooth watercolor terrain completely clean.
 const PapercraftShader = {
   uniforms: {
     tDiffuse: { value: null },
+    tGbuf: { value: null },
     uAmount: { value: 0 },
-    uLevels: { value: 6.0 },
+    uDpr: { value: 1 },
     uTexel: { value: new THREE.Vector2(1 / Math.max(1, innerWidth), 1 / Math.max(1, innerHeight)) },
-    uInk: { value: new THREE.Color(0x2b2018) },
+    uInk: { value: new THREE.Color(0x2b1c11) },
+    uPaperRim: { value: new THREE.Color(0xf6eed7) },
   },
   vertexShader: `
     varying vec2 vUv;
@@ -69,38 +128,171 @@ const PapercraftShader = {
   `,
   fragmentShader: `
     uniform sampler2D tDiffuse;
-    uniform float uAmount, uLevels;
+    uniform sampler2D tGbuf;
+    uniform float uAmount;
+    uniform float uDpr;
     uniform vec2 uTexel;
     uniform vec3 uInk;
+    uniform vec3 uPaperRim;
     varying vec2 vUv;
-    float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
-    float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+
+    float hash21(vec2 p) {
+      p = fract(p * vec2(123.34, 456.21));
+      p += dot(p, p + 45.32);
+      return fract(p.x * p.y);
+    }
+    float vnoise(vec2 p) {
+      vec2 i = floor(p), f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+        f.y
+      );
+    }
+
     void main() {
-      vec3 c = texture2D(tDiffuse, vUv).rgb;
-      // paper palette: quantized tones lifted toward warm cream
-      vec3 q = floor(c * uLevels + 0.5) / uLevels;
-      q = mix(q, vec3(1.0) - (vec3(1.0) - q) * vec3(1.04, 1.0, 0.93), 0.55);
-      // cut-out edges from the luminance gradient
-      vec2 px = uTexel * 1.5;
-      float lx = lum(texture2D(tDiffuse, vUv + vec2(px.x, 0.0)).rgb) - lum(texture2D(tDiffuse, vUv - vec2(px.x, 0.0)).rgb);
-      float ly = lum(texture2D(tDiffuse, vUv + vec2(0.0, px.y)).rgb) - lum(texture2D(tDiffuse, vUv - vec2(0.0, px.y)).rgb);
-      float edge = smoothstep(0.045, 0.16, length(vec2(lx, ly)));
-      // fine paper grain
-      float grain = (hash(floor(vUv / uTexel * 0.6)) - 0.5) * 0.04;
-      vec3 paper = mix(q, uInk, edge * 0.8) + grain;
-      gl_FragColor = vec4(mix(c, paper, uAmount), 1.0);
+      vec3 orig = texture2D(tDiffuse, vUv).rgb;
+      if (uAmount < 0.001) {
+        gl_FragColor = vec4(orig, 1.0);
+        return;
+      }
+
+      vec4 gC = texture2D(tGbuf, vUv);
+      float lenC = length(gC.rgb);
+      float hasGeoC = step(0.001, gC.a);
+      float isPropC = step(0.75, lenC);
+      float dC = hasGeoC > 0.5 ? gC.a : 10000.0;
+      vec3 nC = lenC > 0.05 ? (gC.rgb / lenC) : vec3(0.0, 0.0, 1.0);
+
+      // DPR-normalized 8-tap kernel with weighted coverage for silky anti-aliased lines
+      vec2 px = uTexel * (1.12 * max(1.0, uDpr));
+      vec2 offs[8];
+      offs[0] = vec2( px.x,  0.0);
+      offs[1] = vec2(-px.x,  0.0);
+      offs[2] = vec2( 0.0,  px.y);
+      offs[3] = vec2( 0.0, -px.y);
+      offs[4] = vec2( px.x,  px.y) * 0.72;
+      offs[5] = vec2(-px.x,  px.y) * 0.72;
+      offs[6] = vec2( px.x, -px.y) * 0.72;
+      offs[7] = vec2(-px.x, -px.y) * 0.72;
+
+      float rimSum = 0.0;      // weighted coverage for smooth inner cream cut-paper rim
+      float inkSum = 0.0;      // weighted coverage for smooth outer warm sepia ink contour
+      float creaseInk = 0.0;   // delicate fold-crease line inside props (roofs, rocks, cabins)
+      float creaseLight = 0.0; // subtle folded-paper ridge catchlight
+      float minPropDist = 10000.0;
+
+      float propDepthThresh = max(0.22, dC * 0.011);
+
+      for (int i = 0; i < 8; i++) {
+        float tapW = i < 4 ? 1.0 : 0.707;
+        vec4 gN = texture2D(tGbuf, vUv + offs[i]);
+        float lenN = length(gN.rgb);
+        float hasGeoN = step(0.001, gN.a);
+        float isPropN = step(0.75, lenN);
+        float dN = hasGeoN > 0.5 ? gN.a : 10000.0;
+        vec3 nN = lenN > 0.05 ? (gN.rgb / lenN) : vec3(0.0, 0.0, 1.0);
+
+        if (isPropC > 0.5) {
+          // 1) Prop bordering ground or sky -> guaranteed outer cut-paper edge
+          if (isPropN < 0.5) {
+            float dirBoost = 0.86 + 0.14 * clamp(dot(normalize(offs[i]), normalize(vec2(-0.35, 0.94))), -1.0, 1.0);
+            rimSum += tapW * dirBoost;
+          } else {
+            // 2) Closer prop overlapping a farther prop (stacked pine tiers, overlapping trees)
+            float gapFar = dN - dC;
+            if (gapFar > propDepthThresh) {
+              float w = smoothstep(propDepthThresh, propDepthThresh * 2.0, gapFar);
+              rimSum += tapW * w * 0.90;
+            } else if (abs(gapFar) <= propDepthThresh) {
+              // 3) Sharp internal cardstock folds (cabin walls, roof ridges, folded rocks, bridge)
+              float nDiff = 1.0 - max(0.0, dot(nC, nN));
+              if (nDiff > 0.24) {
+                float cw = smoothstep(0.24, 0.56, nDiff);
+                creaseInk = max(creaseInk, cw);
+                float upDiff = max(0.0, nC.y - nN.y);
+                creaseLight = max(creaseLight, cw * smoothstep(0.12, 0.50, upDiff));
+              }
+            }
+          }
+        }
+
+        // Outer sepia ink outline: drawn on ground/sky pixel right outside a prop,
+        // OR on a farther prop pixel right behind a closer prop.
+        if (isPropN > 0.5) {
+          if (isPropC < 0.5) {
+            inkSum += tapW;
+            minPropDist = min(minPropDist, dN);
+          } else {
+            float tN = max(0.22, dN * 0.011);
+            float gapNear = dC - dN;
+            if (gapNear > tN) {
+              float ow = smoothstep(tN, tN * 2.0, gapNear);
+              inkSum += tapW * ow;
+              minPropDist = min(minPropDist, dN);
+            }
+          }
+        }
+      }
+
+      // Smooth anti-aliased edge coverage (eliminates jagged 1px stair-stepping)
+      float rimHit = smoothstep(0.06, 0.36, rimSum / 6.828);
+      float outerInk = smoothstep(0.06, 0.34, inkSum / 6.828);
+
+      // Distance attenuation keeps distant horizon & globe-view trees delicate and clean
+      float distAttenC = 1.0 - smoothstep(46.0, 118.0, dC);
+      float distAttenInk = 1.0 - smoothstep(50.0, 130.0, minPropDist);
+
+      // Gentle hand-inked pen pressure variation
+      float penVar = 0.86 + 0.14 * vnoise(vUv * vec2(260.0, 180.0));
+
+      vec3 col = orig;
+
+      // 1. Subtle warm ivory tabletop paper finish + ultra-fine paper fiber on lit surfaces only
+      float lum = dot(col, vec3(0.299, 0.587, 0.114));
+      float litMask = smoothstep(0.08, 0.28, lum) * hasGeoC;
+      col *= mix(vec3(1.0), vec3(1.022, 1.004, 0.962), litMask * 0.65);
+      float fineTooth = (vnoise(vUv * vec2(520.0, 360.0)) - 0.5) * 0.032 * litMask;
+      col += fineTooth;
+
+      // 2. Delicate fold creases on props (warm folded highlight + crisp sepia crease)
+      col = mix(col, min(col * 1.14 + vec3(0.045, 0.038, 0.022), vec3(1.0)), creaseLight * distAttenC * 0.30);
+      col = mix(col, uInk, creaseInk * distAttenC * 0.38 * penVar);
+
+      // 3. Signature scissor-cut pale cream cardstock core rim inside prop silhouettes
+      col = mix(col, uPaperRim, rimHit * distAttenC * 0.72);
+
+      // 4. Crisp outer warm sepia ink silhouette contour right outside props
+      col = mix(col, uInk, outerInk * distAttenInk * 0.84 * penVar);
+
+      // 5. Soft tabletop corner falloff (gentle, clean, never muddy brown)
+      float edgeDist = length((vUv - 0.5) * vec2(1.05, 1.12));
+      float vig = smoothstep(0.58, 0.98, edgeDist);
+      col *= 1.0 - vig * 0.09;
+
+      gl_FragColor = vec4(mix(orig, col, uAmount), 1.0);
     }
   `,
 };
 const paperPass = new ShaderPass(PapercraftShader);
+// Render-target textures cannot be cloned by UniformsUtils.clone inside ShaderPass,
+// so bind paperGTarget.texture directly after construction.
+paperPass.uniforms.tGbuf.value = paperGTarget.texture;
+paperPass.enabled = false;
 composer.addPass(paperPass);
 function updatePaperTexel() {
   try {
     const pr = renderer.getPixelRatio();
-    paperPass.uniforms.uTexel.value.set(1 / Math.max(1, innerWidth * pr), 1 / Math.max(1, innerHeight * pr));
+    const w = Math.max(1, Math.round(innerWidth * pr));
+    const h = Math.max(1, Math.round(innerHeight * pr));
+    paperPass.uniforms.uTexel.value.set(1 / w, 1 / h);
+    paperPass.uniforms.uDpr.value = pr;
+    paperGTarget.setSize(w, h);
   } catch { /* headless */ }
 }
 updatePaperTexel();
+let papercraftCam = 0; // 1 in papercraft mode: warm diorama light rig & cardstock visuals
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
@@ -149,6 +341,7 @@ const skyUniforms = {
   uHorizon: { value: new THREE.Color(0x173c42) },
   uSunDir: { value: new THREE.Vector3(0.4, 0.8, 0.25).normalize() },
   uSunCol: { value: new THREE.Color(0xfff3ce) },
+  uPaper: paperMatUniforms.uPaper,
 };
 const skyDome = new THREE.Mesh(
   new THREE.SphereGeometry(400 * S, 40, 24),
@@ -166,7 +359,13 @@ const skyDome = new THREE.Mesh(
     `,
     fragmentShader: `
       uniform vec3 uTop, uHorizon, uSunCol, uSunDir;
+      uniform float uPaper;
       varying vec3 vDir;
+      float skyHash(vec2 p) {
+        p = fract(p * vec2(127.1, 311.7));
+        p += dot(p, p + 34.5);
+        return fract(p.x * p.y);
+      }
       void main() {
         vec3 d = normalize(vDir);
         float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
@@ -174,6 +373,16 @@ const skyDome = new THREE.Mesh(
         float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
         col += uSunCol * (pow(sunDot, 420.0) * 0.8 + pow(sunDot, 18.0) * 0.06 + pow(sunDot, 3.0) * 0.02);
         col = mix(col, uHorizon, smoothstep(0.08, -0.4, d.y) * 0.45);
+        if (uPaper > 0.01) {
+          // Clean matte slate-indigo construction paper backdrop (no banding, no muddy olive)
+          vec3 pTop = mix(vec3(0.055, 0.105, 0.175), vec3(0.11, 0.21, 0.29), smoothstep(0.05, 0.20, uHorizon.g));
+          vec3 pHor = mix(vec3(0.10, 0.17, 0.25), vec3(0.19, 0.34, 0.41), smoothstep(0.05, 0.20, uHorizon.g));
+          vec3 pCol = mix(pHor, pTop, smoothstep(0.38, 0.96, h));
+          pCol += vec3(0.98, 0.92, 0.78) * (pow(sunDot, 160.0) * 0.35 + pow(sunDot, 12.0) * 0.05);
+          // Ultra-fine paper tooth dithering eliminates any 8-bit gradient banding
+          float tooth = (skyHash(gl_FragCoord.xy * 0.5) - 0.5) * 0.012;
+          col = mix(col, pCol + tooth, uPaper);
+        }
         gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -181,6 +390,7 @@ const skyDome = new THREE.Mesh(
     `,
   })
 );
+skyDome.userData.noPaperOutline = true;
 skyDome.frustumCulled = false;
 skyDome.renderOrder = -100;
 scene.add(skyDome);
@@ -968,8 +1178,155 @@ scene.add(planetGroup);
     vertexColors: true, flatShading: true, roughness: 0.94, metalness: 0.0,
   }));
   planet.receiveShadow = true;
+  planet.layers.enable(2); // dedicated G-buffer layer so terrain is tagged separately from props
+  planet.userData._origGeo = geo;
+  planet.userData._origMat = planet.material;
   planetGroup.add(planet);
   planetMesh = planet;
+}
+// Lazily built smooth cold-pressed watercolor cardstock terrain for Papercraft mode:
+// smooth analytical normals (no harsh ground triangles), world-space mottled paper
+// washes & fiber tooth, layered cardstock contour steps on hills, and cream shoreline rims.
+function getPlanetPaperAssets() {
+  if (planetMesh.userData._paperGeo && planetMesh.userData._paperMat) {
+    return { geo: planetMesh.userData._paperGeo, mat: planetMesh.userData._paperMat };
+  }
+  const geo = new THREE.IcosahedronGeometry(R, 44);
+  const pos = geo.attributes.position;
+  const count = pos.count;
+  const colors = new Float32Array(count * 3);
+  const normals = new Float32Array(count * 3);
+  const elevs = new Float32Array(count);
+  const v = new THREE.Vector3(), n = new THREE.Vector3(), c = new THREE.Color();
+  const t1 = new THREE.Vector3(), t2 = new THREE.Vector3();
+  const n1 = new THREE.Vector3(), n2 = new THREE.Vector3();
+  const p0 = new THREE.Vector3(), p1 = new THREE.Vector3(), p2 = new THREE.Vector3();
+  const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), sm = new THREE.Vector3();
+  const eps = 0.014;
+  for (let i = 0; i < count; i++) {
+    v.fromBufferAttribute(pos, i);
+    n.copy(v).normalize();
+    const h = heightFor(n);
+    p0.copy(n).multiplyScalar(R + h);
+    pos.setXYZ(i, p0.x, p0.y, p0.z);
+    elevs[i] = h;
+    // Smooth analytical terrain normal via tangent-plane finite differences
+    if (Math.abs(n.y) < 0.95) t1.set(-n.z, 0, n.x).normalize();
+    else t1.set(1, 0, 0);
+    t2.crossVectors(n, t1).normalize();
+    n1.copy(n).addScaledVector(t1, eps).normalize();
+    n2.copy(n).addScaledVector(t2, eps).normalize();
+    p1.copy(n1).multiplyScalar(R + heightFor(n1));
+    p2.copy(n2).multiplyScalar(R + heightFor(n2));
+    e1.subVectors(p1, p0);
+    e2.subVectors(p2, p0);
+    sm.crossVectors(e1, e2).normalize();
+    if (sm.dot(n) < 0) sm.negate();
+    normals[i * 3] = sm.x; normals[i * 3 + 1] = sm.y; normals[i * 3 + 2] = sm.z;
+    // Smooth per-vertex biome color (zero triangle-mosaic jitter)
+    groundColor(n, c);
+    colors[i * 3] = c.r; colors[i * 3 + 1] = c.g; colors[i * 3 + 2] = c.b;
+  }
+  geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.setAttribute('aElev', new THREE.BufferAttribute(elevs, 1));
+
+  const pMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    flatShading: false,
+    roughness: 1.0,
+    metalness: 0.0,
+  });
+  pMat.customProgramCacheKey = () => 'papercraft-terrain-v1';
+  pMat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `
+        #include <common>
+        attribute float aElev;
+        varying vec3 vPaperWp;
+        varying float vPaperElev;
+      `)
+      .replace('#include <project_vertex>', `
+        #include <project_vertex>
+        vPaperWp = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        vPaperElev = aElev;
+      `);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `
+        #include <common>
+        varying vec3 vPaperWp;
+        varying float vPaperElev;
+        float ptHash(vec3 p) {
+          p = fract(p * vec3(443.897, 441.423, 437.195));
+          p += dot(p, p.yzx + 19.19);
+          return fract((p.x + p.y) * p.z);
+        }
+        float ptNoise(vec3 p) {
+          vec3 i = floor(p), f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(mix(ptHash(i), ptHash(i + vec3(1,0,0)), f.x),
+                mix(ptHash(i + vec3(0,1,0)), ptHash(i + vec3(1,1,0)), f.x), f.y),
+            mix(mix(ptHash(i + vec3(0,0,1)), ptHash(i + vec3(1,0,1)), f.x),
+                mix(ptHash(i + vec3(0,1,1)), ptHash(i + vec3(1,1,1)), f.x), f.y),
+            f.z
+          );
+        }
+        float ptFbm(vec3 p) {
+          return ptNoise(p) * 0.55 + ptNoise(p * 2.17 + 7.3) * 0.28 + ptNoise(p * 4.61 + 13.7) * 0.17;
+        }
+      `)
+      .replace('#include <color_fragment>', `
+        #include <color_fragment>
+        // Harmonize ground biome pigments into the warm reference watercolor cardstock palette
+        vec3 gc = diffuseColor.rgb;
+        float lumG = dot(gc, vec3(0.299, 0.587, 0.114));
+        // Meadow & forest greens -> warm golden-olive & mossy watercolor paper
+        float isGreen = smoothstep(0.01, 0.08, gc.g - max(gc.r, gc.b));
+        float isBrightGreen = smoothstep(0.14, 0.34, lumG);
+        vec3 springOlive = vec3(gc.g * 1.14, gc.g * 0.98, gc.g * 0.24);
+        vec3 mossForest  = vec3(gc.g * 0.78, gc.g * 0.88, gc.g * 0.26);
+        gc = mix(gc, mix(mossForest, springOlive, isBrightGreen), isGreen * 0.72);
+        // Warm sandy ochre parchment for deserts & shores
+        float isWarm = smoothstep(0.04, 0.14, gc.r - gc.b) * (1.0 - isGreen);
+        gc = mix(gc, gc * vec3(1.04, 0.98, 0.86), isWarm * 0.45);
+        // Soft cool lavender-blue-white winter paper for snow
+        float isSnow = smoothstep(0.55, 0.80, min(gc.r, min(gc.g, gc.b)));
+        gc = mix(gc, vec3(0.64, 0.69, 0.79) * (0.94 + 0.12 * lumG), isSnow * 0.52);
+        // Lift volcanic rock out of crushed black into warm charcoal-sepia cardboard
+        float isDark = 1.0 - smoothstep(0.06, 0.22, lumG);
+        gc = mix(gc, gc * 1.25 + vec3(0.045, 0.036, 0.028), isDark * 0.55);
+
+        // World-space cold-pressed watercolor mottling + fine fibrous cardstock tooth
+        float wash   = ptFbm(vPaperWp * 0.34);
+        float blotch = ptFbm(vPaperWp * 1.25 + 4.2);
+        float fiber  = ptNoise(vPaperWp * 5.2) * 0.55 + ptNoise(vPaperWp * 13.5) * 0.45;
+        float grainStreak = ptNoise(vec3(vPaperWp.x * 18.0 + vPaperWp.y * 5.0, vPaperWp.y * 4.5, vPaperWp.z * 18.0));
+        gc *= 0.84 + wash * 0.30;
+        gc *= 0.92 + blotch * 0.16;
+        gc *= 0.94 + fiber * 0.12;
+        gc *= 0.97 + grainStreak * 0.06;
+
+        // Subtle layered cardstock contour terraces on hills & mountain ridges (like reference hills)
+        if (vPaperElev > 0.52) {
+          float hillMask = smoothstep(0.52, 1.20, vPaperElev);
+          float cPhase = fract(vPaperElev * 1.12);
+          float cutRim = smoothstep(0.86, 0.96, cPhase) * (1.0 - smoothstep(0.96, 1.0, cPhase));
+          float stepShad = (1.0 - smoothstep(0.0, 0.18, cPhase)) * 0.20;
+          gc *= 1.0 - stepShad * hillMask;
+          gc = mix(gc, vec3(0.90, 0.86, 0.74), cutRim * hillMask * 0.45);
+        }
+
+        // Clean cream cut-paper bank lip right along coastlines & riverbanks
+        float shoreLip = smoothstep(0.08, 0.15, vPaperElev) * (1.0 - smoothstep(0.17, 0.28, vPaperElev));
+        gc = mix(gc, vec3(0.88, 0.83, 0.69), shoreLip * 0.42);
+
+        diffuseColor.rgb = gc;
+      `);
+  };
+  planetMesh.userData._paperGeo = geo;
+  planetMesh.userData._paperMat = pMat;
+  return { geo, mat: pMat };
 }
 // ocean & river shell: matte stepped origami water with concentric depth bands,
 // crisp shoreline foam, and a pale-aqua central river current ribbon.
@@ -981,6 +1338,7 @@ const oceanUniforms = {
   uShallow: { value: new THREE.Color(0x54cebe) },
   uFoam: { value: new THREE.Color(0xeff8f5) },
   uSky: { value: new THREE.Color(0x88c8d8) },
+  uPaper: paperMatUniforms.uPaper,
 };
 const ocean = (() => {
   const oGeo = new THREE.SphereGeometry(R + 0.12, 224, 144);
@@ -1028,12 +1386,28 @@ const ocean = (() => {
       }
     `,
     fragmentShader: `
-      uniform float uTime;
+      uniform float uTime, uPaper;
       uniform vec3 uSunDir, uDeep, uMid, uShallow, uFoam, uSky;
       varying float vShore;
       varying float vRiver;
       varying vec3 vWorldPos;
       varying vec3 vNormalW;
+      float wHash(vec3 p) {
+        p = fract(p * vec3(443.897, 441.423, 437.195));
+        p += dot(p, p.yzx + 19.19);
+        return fract((p.x + p.y) * p.z);
+      }
+      float wNoise(vec3 p) {
+        vec3 i = floor(p), f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(mix(wHash(i), wHash(i + vec3(1,0,0)), f.x),
+              mix(wHash(i + vec3(0,1,0)), wHash(i + vec3(1,1,0)), f.x), f.y),
+          mix(mix(wHash(i + vec3(0,0,1)), wHash(i + vec3(1,0,1)), f.x),
+              mix(wHash(i + vec3(0,1,1)), wHash(i + vec3(1,1,1)), f.x), f.y),
+          f.z
+        );
+      }
       void main() {
         vec3 n = normalize(vNormalW);
         // 3 smooth origami bathymetry bands (deep -> mid -> shallow lagoon shelf)
@@ -1054,6 +1428,49 @@ const ocean = (() => {
         float ndl = max(0.32, dot(n, uSunDir) * 0.62 + 0.38);
         vec3 col = waterCol * ndl + uFoam * (foam * 0.82);
         float alpha = mix(0.94, 0.78, bandShallow) + foam * 0.12;
+
+        if (uPaper > 0.01) {
+          // Reference papercraft water: flat matte teal cardstock inlaid beneath cut land paper,
+          // accented with crisp hand-drawn cream-white river streak lines & concentric shore rings.
+          vec3 pDeep = vec3(0.06, 0.31, 0.36);
+          vec3 pMid  = vec3(0.09, 0.42, 0.45);
+          vec3 pShal = vec3(0.12, 0.50, 0.52);
+          vec3 pWater = mix(pDeep, pMid, bandMid);
+          pWater = mix(pWater, pShal, max(bandShallow * 0.75, vRiver * 0.75));
+          // Matte paper fiber & watercolor wash in world space
+          float pGrain = wNoise(vWorldPos * 3.4) * 0.6 + wNoise(vWorldPos * 10.2) * 0.4;
+          pWater *= 0.89 + pGrain * 0.22;
+
+          // Hand-drawn flowing white current streaks along the Great River
+          float streamCoord = vWorldPos.x * 2.5 + vWorldPos.z * 2.5 + sin(vWorldPos.y * 1.1) * 0.85;
+          float streakBand = abs(fract(streamCoord * 0.78) - 0.5);
+          float dash = smoothstep(0.14, 0.40, sin(vWorldPos.y * 2.2 - uTime * 1.9 + floor(streamCoord * 0.78) * 2.7));
+          float riverLines = (1.0 - smoothstep(0.035, 0.095, streakBand)) * dash * smoothstep(0.16, 0.50, vRiver);
+
+          // Concentric hand-drawn cream ripple rings along shorelines & lagoons
+          float ringPhase = fract(-vShore * 4.8 + uTime * 0.18);
+          float ringLine = (1.0 - smoothstep(0.035, 0.095, abs(ringPhase - 0.5)))
+                         * smoothstep(-0.65, -0.20, vShore) * (1.0 - smoothstep(-0.10, -0.02, vShore));
+          float ringBreak = smoothstep(0.28, 0.62, wNoise(vWorldPos * 1.35 + vec3(0.0, uTime * 0.12, 0.0)));
+          float shoreLines = ringLine * ringBreak * (1.0 - vRiver * 0.65);
+
+          // Recessed cardstock drop shadow right beneath the overhanging land edge
+          float shoreFw = max(fwidth(vShore), 0.004);
+          float bankShadow = smoothstep(-shoreFw * 4.5, -shoreFw * 0.8, vShore) * (1.0 - smoothstep(-shoreFw * 0.4, shoreFw * 0.5, vShore));
+          pWater *= 1.0 - bankShadow * 0.30;
+
+          // Screen-space uniform cream cut-paper bank rim (never blobs on flat mudbanks)
+          float creamBank = (1.0 - smoothstep(shoreFw * 0.8, shoreFw * 2.6, abs(vShore + 0.008)))
+                          * smoothstep(-0.08, -0.02, vShore) * (1.0 - smoothstep(0.02, 0.06, vShore));
+
+          float pNdl = max(0.58, dot(n, uSunDir) * 0.42 + 0.58);
+          vec3 pCol = pWater * pNdl;
+          vec3 creamInk = vec3(0.92, 0.91, 0.83);
+          pCol = mix(pCol, creamInk, clamp(riverLines * 0.78 + shoreLines * 0.58 + creamBank * 0.82, 0.0, 0.90));
+          col = mix(col, pCol, uPaper);
+          alpha = mix(alpha, clamp(0.96 + creamBank * 0.04, 0.0, 0.99), uPaper);
+        }
+
         gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.98));
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -1063,6 +1480,7 @@ const ocean = (() => {
   });
   const m = new THREE.Mesh(oGeo, oMat);
   m.receiveShadow = true;
+  m.userData.noPaperOutline = true;
   return m;
 })();
 scene.add(ocean);
@@ -1095,6 +1513,7 @@ scene.add(ocean);
   pebInst.count = pi;
   pebInst.instanceMatrix.needsUpdate = true;
   if (pebInst.instanceColor) pebInst.instanceColor.needsUpdate = true;
+  pebInst.userData.noPaperOutline = true;
   scene.add(pebInst);
 }
 
@@ -1112,6 +1531,7 @@ const atmoUniforms = {
   uHeight: { value: 2.4 }, // scale height: a thin, barely-there rim
   uPlanetR: { value: R },
   uAtmoR: { value: ATMO_R },
+  uPaper: paperMatUniforms.uPaper,
 };
 const atmo = new THREE.Mesh(
   new THREE.SphereGeometry(ATMO_R, 64, 40),
@@ -1127,7 +1547,7 @@ const atmo = new THREE.Mesh(
     `,
     fragmentShader: `
       uniform vec3 uDay, uNight, uDusk, uSunDir;
-      uniform float uDensity, uHeight, uPlanetR, uAtmoR;
+      uniform float uDensity, uHeight, uPlanetR, uAtmoR, uPaper;
       varying vec3 vWorldPos;
       void main() {
         vec3 ro = cameraPosition;
@@ -1168,6 +1588,12 @@ const atmo = new THREE.Mesh(
         vec3 col = mix(uNight, uDay, day);
         float dusk = (1.0 - smoothstep(0.0, 0.3, abs(sun))) * (0.25 + day * 0.75);
         col = mix(col, uDusk, dusk * 0.6);
+        if (uPaper > 0.01) {
+          // Soft warm parchment-aqua horizon halo in papercraft mode (gentle, smooth, zero banding)
+          vec3 pAtmo = mix(vec3(0.22, 0.36, 0.50), vec3(0.68, 0.78, 0.76), day);
+          col = mix(col, pAtmo, uPaper * 0.85);
+          opacity *= mix(1.0, 0.45, uPaper);
+        }
         gl_FragColor = vec4(col * opacity, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -1182,6 +1608,7 @@ const atmo = new THREE.Mesh(
 );
 atmo.frustumCulled = false;
 atmo.renderOrder = 2;
+atmo.userData.noPaperOutline = true;
 scene.add(atmo);
 
 // ---------- animated registries (declared up top, before the stars block) ----------
@@ -3790,13 +4217,16 @@ function repairBridge(i) {
 // ---------- clouds ----------
 {
   const cm = mat(0xeef6f4, { roughness: 0.94, transparent: true, opacity: 0.9 });
+  cm.userData.isPaperCloud = true;
   for (let i = 0; i < 7; i++) {
     const c = new THREE.Group();
+    c.userData.noPaperOutline = true;
     for (let k = 0; k < 4; k++) {
       const s = new THREE.Mesh(new THREE.IcosahedronGeometry(rand(1.35, 2.35), 1), cm);
       s.position.set(k * 1.6 - 2.4, rand(-0.25, 0.55), rand(-0.5, 0.5));
       s.scale.set(rand(1.0, 1.35), rand(0.62, 0.88), rand(0.85, 1.15));
       s.castShadow = false; s.receiveShadow = false;
+      s.userData.noPaperOutline = true;
       c.add(s);
     }
     const a = rand(Math.PI * 2), rr = R + rand(18, 28);
@@ -4008,24 +4438,26 @@ function pickMangroveBushSpot() {
 }
 const bushGrassMat = mat(0xffffff, { roughness: 1 });
 const bushFlowerMat = mat(0xffffff, { roughness: 0.68 });
+bushGrassMat.userData.noPaperOutline = true;
+bushFlowerMat.userData.noPaperOutline = true;
 const grassBushGeo = makeGrassBushGeometry(9);
 const flowerBushGeo = makeFlowerBushGeometry(6);
 // Dense mixed grass patches through the green biomes.
 scatterBushClumps(grassBushGeo, bushGrassMat, 250, 5, 10,
-  [0x3f8a4a, 0x4da855, 0x5cb85a, 0x2f9e5f, 0x6b9a4a], pickGreenBushSpot, { spread: 2.4 });
+  [0x3f8a4a, 0x4da855, 0x5cb85a, 0x2f9e5f, 0x6b9a4a], pickGreenBushSpot, { spread: 2.4 }).userData.noPaperOutline = true;
 // Wildflower patches tucked into those same green meadows.
 scatterBushClumps(flowerBushGeo, bushFlowerMat, 130, 3, 7,
-  [0xffd94a, 0xff8fb3, 0x74c8ff, 0xc792ff, 0xfff4d2], pickGreenBushSpot, { spread: 2.8, lift: 0.03 });
+  [0xffd94a, 0xff8fb3, 0x74c8ff, 0xc792ff, 0xfff4d2], pickGreenBushSpot, { spread: 2.8, lift: 0.03 }).userData.noPaperOutline = true;
 // Thick grass bushes and flowers along the Great River's banks.
 scatterBushClumps(grassBushGeo, bushGrassMat, 90, 4, 9,
-  [0x3f7a4a, 0x4f9a52, 0x5b8a4a, 0x7aa85c], pickRiverBankSpot, { spread: 1.9, sMin: 0.8, sMax: 1.5 });
+  [0x3f7a4a, 0x4f9a52, 0x5b8a4a, 0x7aa85c], pickRiverBankSpot, { spread: 1.9, sMin: 0.8, sMax: 1.5 }).userData.noPaperOutline = true;
 scatterBushClumps(flowerBushGeo, bushFlowerMat, 28, 2, 5,
-  [0xfff4d2, 0xffd94a, 0xff8fb3, 0xc792ff], pickRiverBankSpot, { spread: 2.0, lift: 0.03 });
+  [0xfff4d2, 0xffd94a, 0xff8fb3, 0xc792ff], pickRiverBankSpot, { spread: 2.0, lift: 0.03 }).userData.noPaperOutline = true;
 // The savannah keeps its dry golden grass, but in natural clustered tufts.
 scatterBushClumps(grassBushGeo, bushGrassMat, 85, 4, 8,
-  [0xb99b52, 0xc9ad63, 0xd9b25a, 0xa58548], pickSavannahBushSpot, { spread: 2.3, sMin: 0.55, sMax: 1.05 });
+  [0xb99b52, 0xc9ad63, 0xd9b25a, 0xa58548], pickSavannahBushSpot, { spread: 2.3, sMin: 0.55, sMax: 1.05 }).userData.noPaperOutline = true;
 scatterBushClumps(grassBushGeo, bushGrassMat, 62, 4, 9,
-  [0x3f7a4a, 0x557a4a, 0x6b8a5a, 0x4f8a54], pickMangroveBushSpot, { spread: 2.2, sMin: 0.7, sMax: 1.3 });
+  [0x3f7a4a, 0x557a4a, 0x6b8a5a, 0x4f8a54], pickMangroveBushSpot, { spread: 2.2, sMin: 0.7, sMax: 1.3 }).userData.noPaperOutline = true;
 scatterInstanced(new THREE.DodecahedronGeometry(0.42, 0), mat(0xffffff, { roughness: 1 }), 90,
   ['farm', 'oasis', 'forest', 'cove', 'volcano', 'arctic'], 0.5, 1.4, [0x9aa0a6, 0x7d848c, 0xb9c2c9, 0xdce9f2, 0x5d4a38], { shadow: true, lift: 0.1, clear: [[2, 50, 3.4]] });
 scatterInstanced(new THREE.IcosahedronGeometry(0.7, 1), mat(0xffffff, { roughness: 1 }), 70,
@@ -5040,6 +5472,7 @@ function loadHeroCharacter(key) {
           }
         }
       });
+      if (papercraftCam && typeof patchPapercraftSubtree === 'function') patchPapercraftSubtree(root);
       g.bones = bones;
       g.meshCount = meshCount;
 
@@ -8578,9 +9011,20 @@ function updateSky() {
   const ang = t * Math.PI * 2 - Math.PI / 2;
   sun.position.set(Math.cos(ang) * 60 * S, Math.sin(ang) * 60 * S + 8 * S, 25 * S);
   atmoUniforms.uSunDir.value.copy(sun.position).normalize();
-  sun.intensity = 0.55 + dayF * 2.0;
-  if (hemiL) hemiL.intensity = 0.65 + dayF * 0.55;
-  ambientL.intensity = 0.38 + dayF * 0.24;
+  sun.intensity = (0.55 + dayF * 2.0) * (papercraftCam ? 1.02 : 1);
+  if (hemiL) {
+    hemiL.intensity = (0.65 + dayF * 0.55) * (papercraftCam ? 1.18 : 1);
+    if (papercraftCam) {
+      hemiL.color.setHex(0xfbf1dc);
+      hemiL.groundColor.setHex(0x6c7fa0);
+    } else {
+      hemiL.color.setHex(0xeef6e8);
+      hemiL.groundColor.setHex(0x365f70);
+    }
+  }
+  ambientL.intensity = (0.38 + dayF * 0.24) * (papercraftCam ? 1.48 : 1);
+  ambientL.color.setHex(papercraftCam ? 0xf5ebd6 : 0x9bc7cf);
+  sun.color.setHex(papercraftCam ? 0xfff1ce : 0xfff3d4);
   if (starPts) starPts.material.opacity = 0.72 * (1 - dayF) + 0.16;
   for (const L of nightLights) L.l.intensity = L.base * (1 - dayF * 0.7);
   // the dome follows the clock, with a subtle warm dawn/dusk horizon lift
@@ -14334,6 +14778,7 @@ fogShroud.name = 'fog-of-war';
 fogShroud.frustumCulled = false;
 fogShroud.renderOrder = 20;
 fogShroud.visible = false; // title/menu vista stays unobscured
+fogShroud.userData.noPaperOutline = true;
 scene.add(fogShroud);
 // Reveal the starting patch immediately, then keep painting as the hero walks.
 fogRevealAtPlayer(true);
@@ -14416,14 +14861,17 @@ moonSpr.scale.setScalar(13 * S); scene.add(moonSpr);
 const clouds = [];
 {
   const cloudMat = mat(0xeef6f4, { roughness: 0.94, transparent: true, opacity: 0.9 });
+  cloudMat.userData.isPaperCloud = true;
   for (let i = 0; i < 9; i++) {
     const c = new THREE.Group();
+    c.userData.noPaperOutline = true;
     const puffs = 5 + ((Math.random() * 3) | 0);
     for (let k = 0; k < puffs; k++) {
       const s = new THREE.Mesh(new THREE.IcosahedronGeometry(rand(1.6, 2.7), 1), cloudMat);
       s.position.set(k * rand(1.4, 2.1) - puffs * 0.85, rand(-0.55, 0.7), rand(-1.0, 1.0));
       s.scale.set(rand(1.05, 1.45), rand(0.58, 0.85), rand(0.85, 1.2));
       s.castShadow = false; s.receiveShadow = false;
+      s.userData.noPaperOutline = true;
       c.add(s);
     }
     const a = rand(Math.PI * 2), rr = R + rand(18, 26);
@@ -14624,7 +15072,7 @@ tickers.push((t, dt) => {
     f.m.scale.set(k, 1, k);
     f.m.material.opacity = 0.35 + Math.sin(t * 1.4 + f.ph) * 0.12;
   }
-  windowGlowM.emissiveIntensity = night ? 1.6 : 0.4;
+  windowGlowM.emissiveIntensity = night ? 1.8 : (papercraftCam ? 1.15 : 0.4);
   shroomCapM.emissiveIntensity = night ? 1.4 + Math.sin(t * 2.5) * 0.4 : 0.4;
   // embers rise from the two hearths
   emberT -= dt;
@@ -14648,7 +15096,7 @@ const SETTINGS_GROUPS = [
 const SETTINGS_DEFS = [
   { id: 'sound', group: 'audio', name: 'Sound', desc: 'Chimes, barks & toasts', opts: [true, false], labels: { true: 'On 🔊', false: 'Off 🔇' } },
   { id: 'quality', group: 'graphics', name: 'Graphics quality', desc: 'Low helps slow devices', opts: ['high', 'low'], labels: { high: 'High ✨', low: 'Low ⚡' } },
-  { id: 'artStyle', group: 'graphics', name: 'Art style', desc: 'Papercraft: cut-out edges, paper tones, faceted shapes', opts: ['storybook', 'papercraft'], labels: { storybook: 'Storybook 📖', papercraft: 'Papercraft diorama 🏺' } },
+  { id: 'artStyle', group: 'graphics', name: 'Art style', desc: 'Papercraft board: printed paper palette, ink outlines, paper texture', opts: ['storybook', 'papercraft'], labels: { storybook: 'Storybook 📖', papercraft: 'Papercraft diorama 🏺' } },
   { id: 'hero', group: 'gameplay', name: 'Traveler', desc: 'Pip the Sprout Keeper or Nova the Starlight Explorer', opts: ['pip', 'nova'], labels: { pip: 'Pip 🌱', nova: 'Nova ⭐' } },
   { id: 'cam', group: 'camera', name: 'Camera orbit speed', desc: 'Mouse-drag sensitivity', opts: ['slow', 'normal', 'fast'], labels: { slow: 'Slow', normal: 'Normal', fast: 'Fast' } },
   { id: 'cameraDistance', group: 'camera', name: 'Camera distance', desc: 'Follow-camera framing', opts: [0.4, 0.5, 0.7, 1.0], labels: { 0.4: 'Very close', 0.5: 'Close', 0.7: 'Medium', 1: 'Wide' } },
@@ -14697,26 +15145,248 @@ function applySettings() {
     document.body.classList.toggle('contrast-high', settings.contrast === 'high');
   } catch { /* headless */ }
 }
-// Papercraft diorama art style: posterized paper shading in the post stack
-// plus faceted (flat-shaded) surfaces for the cut-paper look.
+// Papercraft diorama art style: smooth watercolor cardstock terrain,
+// world-space fibrous paper & warm gouache materials on all props, matte teal
+// paper water with hand-drawn ripples, clean cream cardstock clouds, and a
+// geometry-aware G-buffer pass for crisp inner cream cut-paper rims + fine
+// warm sepia ink outlines.
+const _paperPatchedMats = new WeakSet();
+function patchMaterialForPapercraft(m) {
+  if (!m || !m.isMeshStandardMaterial || _paperPatchedMats.has(m)) return;
+  if (m === planetMesh?.userData?._paperMat || m === planetMesh?.userData?._origMat) return;
+  if (m.userData?.isPaperCloud) return;
+  _paperPatchedMats.add(m);
+  const prevCompile = m.onBeforeCompile;
+  const prevKey = m.customProgramCacheKey ? m.customProgramCacheKey.bind(m) : () => '';
+  m.customProgramCacheKey = () => `${prevKey()}|papercraft-prop-v1`;
+  m.onBeforeCompile = (shader, r) => {
+    if (prevCompile) prevCompile.call(m, shader, r);
+    shader.uniforms.uPaper = paperMatUniforms.uPaper;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `
+        #include <common>
+        varying vec3 vPWorldPos;
+      `)
+      .replace('#include <project_vertex>', `
+        #include <project_vertex>
+        vec4 _pwp = vec4(transformed, 1.0);
+        #ifdef USE_INSTANCING
+          _pwp = instanceMatrix * _pwp;
+        #endif
+        vPWorldPos = (modelMatrix * _pwp).xyz;
+      `);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `
+        #include <common>
+        uniform float uPaper;
+        varying vec3 vPWorldPos;
+        float ppHash(vec3 p) {
+          p = fract(p * vec3(443.897, 441.423, 437.195));
+          p += dot(p, p.yzx + 19.19);
+          return fract((p.x + p.y) * p.z);
+        }
+        float ppNoise(vec3 p) {
+          vec3 i = floor(p), f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(mix(ppHash(i), ppHash(i + vec3(1,0,0)), f.x),
+                mix(ppHash(i + vec3(0,1,0)), ppHash(i + vec3(1,1,0)), f.x), f.y),
+            mix(mix(ppHash(i + vec3(0,0,1)), ppHash(i + vec3(1,0,1)), f.x),
+                mix(ppHash(i + vec3(0,1,1)), ppHash(i + vec3(1,1,1)), f.x), f.y),
+            f.z
+          );
+        }
+      `)
+      .replace('#include <color_fragment>', `
+        #include <color_fragment>
+        if (uPaper > 0.01) {
+          vec3 pc = diffuseColor.rgb;
+          float lum = dot(pc, vec3(0.299, 0.587, 0.114));
+          // Harmonize props into the warm hand-painted gouache cardstock palette
+          float isGreen = smoothstep(0.015, 0.09, pc.g - max(pc.r, pc.b));
+          float brightG = smoothstep(0.16, 0.36, lum);
+          vec3 deepPine = vec3(pc.g * 0.54, pc.g * 0.78, pc.g * 0.24);
+          vec3 oliveLeaf = vec3(pc.g * 1.06, pc.g * 0.96, pc.g * 0.26);
+          pc = mix(pc, mix(deepPine, oliveLeaf, brightG), isGreen * 0.52);
+          // Warm coral-rose & blush cream gouache for cherry blossoms & warm reds
+          float isPink = smoothstep(0.05, 0.18, pc.r - pc.g) * smoothstep(0.18, 0.45, pc.b);
+          pc = mix(pc, vec3(pc.r * 1.02, pc.g * 0.88 + pc.r * 0.08, pc.b * 0.72), isPink * 0.58);
+          // Warm ivory paper tint on bright whites (wool, walls, snow)
+          float isWhite = smoothstep(0.60, 0.88, min(pc.r, min(pc.g, pc.b)));
+          pc = mix(pc, pc * vec3(1.01, 0.98, 0.91), isWhite * 0.65);
+
+          // World-space watercolor wash + cold-pressed cardstock fiber grain
+          float wash = ppNoise(vPWorldPos * 1.35) * 0.60 + ppNoise(vPWorldPos * 3.4 + 5.1) * 0.40;
+          float tooth = ppNoise(vPWorldPos * 10.5);
+          // Hand-painted gouache brushstroke mottling on cherry blossoms & foliage
+          float mottleAmp = mix(0.18, 0.34, clamp(isPink + isGreen, 0.0, 1.0));
+          pc *= (1.0 - mottleAmp * 0.5) + wash * mottleAmp;
+          // Warm cream petal dabs + deeper coral accents on cherry blossom canopies
+          if (isPink > 0.2) {
+            float dab = ppNoise(vPWorldPos * 4.8 + 11.3);
+            pc = mix(pc, vec3(0.95, 0.84, 0.72), smoothstep(0.66, 0.88, dab) * isPink * 0.52);
+            pc = mix(pc, vec3(0.58, 0.22, 0.18), (1.0 - smoothstep(0.14, 0.34, dab)) * isPink * 0.42);
+          }
+          // Painterly leaf flecks on green trees & bushes
+          if (isGreen > 0.2) {
+            float fleck = ppNoise(vPWorldPos * 5.4 + 3.7);
+            pc *= 0.88 + fleck * 0.26;
+          }
+          pc *= 0.935 + tooth * 0.13;
+
+          diffuseColor.rgb = mix(diffuseColor.rgb, pc, uPaper);
+        }
+      `)
+      .replace('#include <roughnessmap_fragment>', `
+        #include <roughnessmap_fragment>
+        roughnessFactor = mix(roughnessFactor, 1.0, uPaper);
+      `)
+      .replace('#include <metalnessmap_fragment>', `
+        #include <metalnessmap_fragment>
+        metalnessFactor = mix(metalnessFactor, 0.0, uPaper);
+      `)
+      .replace('#include <opaque_fragment>', `
+        if (uPaper > 0.01) {
+          // Soft cool-slate shadow bounce + delicate grazing warm cream cardstock edge catchlight
+          float nv = abs(dot(normalize(normal), normalize(vViewPosition)));
+          float rim = pow(1.0 - clamp(nv, 0.0, 1.0), 3.2);
+          outgoingLight += diffuseColor.rgb * vec3(0.055, 0.062, 0.085) * uPaper;
+          outgoingLight += vec3(0.96, 0.91, 0.78) * rim * (0.045 + 0.06 * smoothstep(0.05, 0.5, dot(diffuseColor.rgb, vec3(0.3, 0.6, 0.1)))) * uPaper;
+        }
+        #include <opaque_fragment>
+      `);
+  };
+  m.needsUpdate = true;
+}
+
+function patchPapercraftSubtree(root) {
+  if (!root) return;
+  root.traverse((o) => {
+    const m = o.material;
+    if (!m) return;
+    for (const mat of (Array.isArray(m) ? m : [m])) patchMaterialForPapercraft(mat);
+  });
+}
+
 function setPapercraftShading(on) {
   try {
+    paperMatUniforms.uPaper.value = on ? 1 : 0;
+    // Swap planet terrain between original faceted origami and smooth watercolor cardstock
+    if (planetMesh) {
+      if (on) {
+        const pa = getPlanetPaperAssets();
+        if (planetMesh.geometry !== pa.geo) planetMesh.geometry = pa.geo;
+        if (planetMesh.material !== pa.mat) planetMesh.material = pa.mat;
+      } else if (planetMesh.userData._origGeo && planetMesh.userData._origMat) {
+        if (planetMesh.geometry !== planetMesh.userData._origGeo) planetMesh.geometry = planetMesh.userData._origGeo;
+        if (planetMesh.material !== planetMesh.userData._origMat) planetMesh.material = planetMesh.userData._origMat;
+      }
+    }
+    // Soften fog-of-war shroud tint in Papercraft mode so unexplored ground reads as cozy twilight paper
+    if (fogShroud?.material?.uniforms?.uColor) {
+      fogShroud.material.uniforms.uColor.value.setHex(on ? 0x162230 : 0x090c0f);
+    }
     scene.traverse((o) => {
       const m = o.material;
       if (!m) return;
       for (const mat of (Array.isArray(m) ? m : [m])) {
-        if (!mat || !('flatShading' in mat)) continue;
-        if (mat.userData.__origFlat === undefined) mat.userData.__origFlat = !!mat.flatShading;
-        const want = on ? true : mat.userData.__origFlat;
-        if (mat.flatShading !== want) { mat.flatShading = want; mat.needsUpdate = true; }
+        if (!mat) continue;
+        if (mat.userData?.isPaperCloud) {
+          if (mat.userData.__origCloudCol === undefined) mat.userData.__origCloudCol = mat.color.getHex();
+          mat.color.setHex(on ? 0xfaf4e4 : mat.userData.__origCloudCol);
+          mat.roughness = on ? 1.0 : 0.94;
+          mat.opacity = on ? 0.96 : 0.9;
+          continue;
+        }
+        if (on && mat.isMeshStandardMaterial) patchMaterialForPapercraft(mat);
       }
     });
   } catch { /* headless */ }
 }
+
+const _paperHidden = [];
+let _paperScanAt = -99;
+function renderPaperGBuffer() {
+  if (!papercraftCam || !planetMesh) return;
+  const now = clock.elapsedTime;
+  if (now - _paperScanAt > 2.5) {
+    _paperScanAt = now;
+    patchPapercraftSubtree(scene);
+  }
+  _paperHidden.length = 0;
+  scene.traverse((o) => {
+    if (!o.visible || o === planetMesh) return;
+    if (o.isPoints || o.isSprite || o.isLine || o.userData?.noPaperOutline) {
+      o.visible = false;
+      _paperHidden.push(o);
+      return;
+    }
+    if (o.isMesh && o.material) {
+      const m = Array.isArray(o.material) ? o.material[0] : o.material;
+      if (m && (m.transparent || m.depthWrite === false || m.userData?.noPaperOutline || m.userData?.isPaperCloud)) {
+        o.visible = false;
+        _paperHidden.push(o);
+      }
+    }
+  });
+
+  const prevTarget = renderer.getRenderTarget();
+  const prevBg = scene.background;
+  const prevOverride = scene.overrideMaterial;
+  const prevAutoClear = renderer.autoClear;
+  const prevShadow = renderer.shadowMap.enabled;
+  const prevClearCol = renderer.getClearColor(_mixCol).clone();
+  const prevClearAlpha = renderer.getClearAlpha();
+  const prevLayerMask = camera.layers.mask;
+  const prevPlanetVis = planetMesh.visible;
+  try {
+    scene.background = null;
+    renderer.shadowMap.enabled = false;
+    renderer.setRenderTarget(paperGTarget);
+    renderer.setClearColor(0x000000, 0);
+    renderer.autoClear = false;
+    renderer.clear(true, true, false);
+
+    // Draw 1: smooth terrain only (layer 2) -> writes depth + tag 0.5
+    planetMesh.visible = true;
+    camera.layers.set(2);
+    scene.overrideMaterial = paperTerrainGMat;
+    renderer.render(scene, camera);
+
+    // Draw 2: solid 3D props (layer 0, terrain hidden) -> writes tag 1.0 occluded by terrain depth
+    planetMesh.visible = false;
+    camera.layers.set(0);
+    scene.overrideMaterial = paperPropGMat;
+    renderer.render(scene, camera);
+  } finally {
+    planetMesh.visible = prevPlanetVis;
+    camera.layers.mask = prevLayerMask;
+    scene.overrideMaterial = prevOverride;
+    scene.background = prevBg;
+    renderer.autoClear = prevAutoClear;
+    renderer.shadowMap.enabled = prevShadow;
+    renderer.setClearColor(prevClearCol, prevClearAlpha);
+    renderer.setRenderTarget(prevTarget);
+    for (let i = 0; i < _paperHidden.length; i++) _paperHidden[i].visible = true;
+    _paperHidden.length = 0;
+  }
+}
+
+function renderSceneFrame() {
+  if (papercraftCam) renderPaperGBuffer();
+  composer.render();
+}
+
+// papercraftCam declared near the shader pass above
 function applyArtStyle() {
   const paper = settings.artStyle === 'papercraft';
-  try { paperPass.uniforms.uAmount.value = paper ? 1 : 0; } catch { /* headless */ }
+  papercraftCam = paper ? 1 : 0;
+  try {
+    paperPass.enabled = paper;
+    paperPass.uniforms.uAmount.value = paper ? 1 : 0;
+  } catch { /* headless */ }
   setPapercraftShading(paper);
+  try { updateSky(); } catch { /* early boot */ }
 }
 function camFactor() { return settings.cam === 'slow' ? 0.5 : (settings.cam === 'fast' ? 2 : 1); }
 function applyFollowZoom() {
@@ -17665,7 +18335,7 @@ function animate() {
     dt *= 0.28; // brief impact slow-mo, then the world catches up
   }
   const t = clock.elapsedTime;
-  if (paused) { orbitYaw += dt * 0.04; hideContextCursor(); composer.render(); return; } // menu vista: slow drift
+  if (paused) { orbitYaw += dt * 0.04; hideContextCursor(); renderSceneFrame(); return; } // menu vista: slow drift
   const simScale = (typeof Simulation !== 'undefined' && Simulation.on) ? (Simulation.speed || 1) : 1;
   if (simScale !== 1) dt = Math.min(0.12, dt * simScale);
   // Adaptive safety: if the first seconds are slow, drop to 1× pixel density
@@ -17680,6 +18350,7 @@ function animate() {
           renderer.setPixelRatio(1);
           composer.setPixelRatio(1);
           composer.setSize(innerWidth, innerHeight);
+          updatePaperTexel();
         } catch { /* headless */ }
       }
       perfTuned = true;
@@ -17723,7 +18394,7 @@ function animate() {
     oceanUniforms.uTime.value = t;
     oceanUniforms.uSunDir.value.copy(sun.position).normalize();
   } catch { /* headless */ }
-  composer.render();
+  renderSceneFrame();
 }
 {
   const n0 = playerPos.clone().normalize();
