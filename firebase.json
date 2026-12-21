@@ -1,5 +1,6 @@
 {
   "hosting": {
+    "site": "mini-planet",
     "public": "dist",
     "ignore": [
       "firebase.json",
